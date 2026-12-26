@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import json
 from collections.abc import Sequence
 from pathlib import Path
@@ -63,7 +64,15 @@ class ErgoTokenizer:
     __len__ = lambda self: self.vocab_size
     num_special_tokens_to_add = lambda self, *a, **kw: 0
     get_added_vocab = lambda self: {}
-    get_vocab = lambda s: {s.sp_model.id_to_piece(i): i for i in range(s.vocab_size)}
+
+    @functools.cached_property
+    def _vocab(self) -> dict[str, int]:
+        id_to_piece = self.sp_model.id_to_piece
+        return {id_to_piece(i): i for i in range(self.vocab_size)}
+
+    def get_vocab(self) -> dict[str, int]:
+        # Shared plain dict (do not mutate): callers check isinstance(vocab, dict).
+        return self._vocab
 
     def __call__(self, text: str | Sequence[str], **kw) -> dict[str, list]:
         e = self.encode
