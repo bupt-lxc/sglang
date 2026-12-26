@@ -6,31 +6,54 @@ from typing import Optional
 
 import torch
 
+from sglang.kernels.arch import current_arch
+from sglang.srt.environ import envs
+
 logger = logging.getLogger(__name__)
 
-try:
-    # AITER owns the FlyDSL toolchain bootstrap; import it before the kernel module.
-    import aiter as _aiter  # noqa: F401
-    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
-
-    from .kernel import create_kda_verify_kernel
-
-    _import_error = None
-except ImportError as e:
-    # Keep only the message. The exception's traceback holds every frame of the
-    # import chain, so a lazy import from a model's load_weights would keep that
-    # frame's weights alive for the life of the process.
-    _import_error = str(e)
-
+create_kda_verify_kernel = None
+_run_compiled = None
+_import_error: Optional[str] = None
 _disabled = False
+
+
+def _is_gfx95() -> bool:
+    hip = current_arch().hip
+    return hip is not None and hip.gcn_arch.startswith("gfx95")
+
+
+def _ensure_loaded() -> None:
+    global create_kda_verify_kernel, _run_compiled, _import_error
+    if _import_error is not None or (
+        create_kda_verify_kernel is not None and _run_compiled is not None
+    ):
+        return
+    try:
+        # AITER owns the FlyDSL toolchain bootstrap; import it before the kernel module.
+        import aiter as _aiter  # noqa: F401
+        from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled as run_compiled
+
+        from .kernel import create_kda_verify_kernel as create_kernel
+
+        if _run_compiled is None:
+            _run_compiled = run_compiled
+        if create_kda_verify_kernel is None:
+            create_kda_verify_kernel = create_kernel
+    except ImportError as e:
+        # Keep only the message so the traceback does not retain caller frames or tensors.
+        _import_error = str(e)
 
 
 def kda_verify_gfx950_available() -> bool:
     global _disabled
-    if _import_error is not None and not _disabled:
+    if _disabled or not envs.SGLANG_USE_AITER.get() or not _is_gfx95():
+        return False
+    _ensure_loaded()
+    if _import_error is not None:
         logger.warning("kda_verify_gfx950_flydsl disabled: %s", _import_error)
         _disabled = True
-    return not _disabled
+        return False
+    return True
 
 
 def default_block_v(batch_size: int) -> int:

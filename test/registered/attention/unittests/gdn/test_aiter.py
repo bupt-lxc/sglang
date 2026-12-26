@@ -94,6 +94,15 @@ class TestAiterGDNVerifyBackendPolicy(CustomTestCase):
             with self.assertRaisesRegex(ValueError, "SGLANG_USE_AITER=1"):
                 self._make_dispatcher()
 
+    def test_dispatcher_requires_supported_rocm_arch(self):
+        """GDN aiter verify rejects ROCm architectures outside gfx942 and gfx95."""
+        with (
+            override_platform(is_hip=True, is_gfx942=False, is_gfx95=False),
+            envs.SGLANG_USE_AITER.override(True),
+            self.assertRaisesRegex(ValueError, "gfx942 or gfx95"),
+        ):
+            self._make_dispatcher()
+
     def test_replayssm_spec_rejects_aiter_verify(self):
         args = ServerArgs(
             model_path="dummy",

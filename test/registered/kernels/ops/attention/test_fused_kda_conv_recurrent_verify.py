@@ -1,10 +1,13 @@
+import builtins
 import sys
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+import sglang.kernels.arch as arch_module
 import sglang.kernels.ops.attention.linear.kda_verify_gfx950_flydsl as flydsl_verify
+from sglang.kernels.arch._hip import HipArch
 from sglang.kernels.ops.attention.linear.fused_kda_conv_recurrent_verify import (
     fused_kda_conv_gating_verify,
 )
@@ -17,6 +20,7 @@ from sglang.kernels.ops.attention.linear.kda_verify_gfx950_flydsl import (
 from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     causal_conv1d_update,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
 from sglang.srt.layers.attention.linear.kda_backend_hip import kda_chain_verify_gfx950
 from sglang.srt.utils import is_gfx95_supported
@@ -350,6 +354,30 @@ _GFX950_RING_CASES = [
     (4, 8, 12, 12, 128, 128, 4, False, -5.0, True, 36),
     (32, 8, 12, 12, 128, 128, 4, False, -5.0, True, 37),
 ]
+
+
+@pytest.mark.parametrize(
+    "gcn_arch,use_aiter",
+    [
+        ("gfx942", True),
+        ("gfx950", False),
+    ],
+)
+def test_gfx950_flydsl_requires_gfx95_and_aiter(monkeypatch, gcn_arch, use_aiter):
+    """gfx950 FlyDSL KDA verify stays off and skips aiter off gfx95 or without SGLANG_USE_AITER."""
+    real_import = builtins.__import__
+
+    def _forbid_aiter(name, *args, **kwargs):
+        if name == "aiter" or name.startswith("aiter."):
+            raise AssertionError(f"unexpected import of {name}")
+        return real_import(name, *args, **kwargs)
+
+    arch = HipArch()
+    arch.props = SimpleNamespace(gcnArchName=gcn_arch)
+    monkeypatch.setattr(arch_module, "_DEVICE_ARCH", arch)
+    monkeypatch.setattr(builtins, "__import__", _forbid_aiter)
+    with envs.SGLANG_USE_AITER.override(use_aiter):
+        assert flydsl_verify.kda_verify_gfx950_available() is False
 
 
 @pytest.mark.skipif(not _is_gfx950(), reason="gfx950 FlyDSL kernel")

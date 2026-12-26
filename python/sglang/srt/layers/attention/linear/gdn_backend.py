@@ -75,7 +75,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
 from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu, is_xpu
-from sglang.srt.utils.aiter import use_aiter
+from sglang.srt.utils.aiter import use_aiter, use_aiter_gfx95, use_aiter_gfx942
 from sglang.srt.utils.device import (
     is_gfx95_supported,
     is_pin_memory_available,
@@ -489,10 +489,10 @@ class GDNKernelDispatcher:
             self.tree_verify_kernel = xpu_kernel
             self.verify_kernel_is_flashinfer = False
         elif verify_backend.is_aiter():
-            if not use_aiter():
+            if not (use_aiter_gfx942() or use_aiter_gfx95()):
                 raise ValueError(
-                    "--linear-attn-verify-backend aiter requires ROCm with "
-                    "SGLANG_USE_AITER=1"
+                    "--linear-attn-verify-backend aiter requires AMD gfx942 or gfx95 "
+                    "with SGLANG_USE_AITER=1"
                 )
             from aiter.ops.flydsl.causal_conv1d_update_kernels import (
                 causal_conv1d_update_sglang_flydsl,

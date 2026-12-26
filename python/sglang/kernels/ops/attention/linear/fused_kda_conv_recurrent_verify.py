@@ -36,6 +36,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_arch_support_pdl, is_hip_runtime
 from sglang.kernels.ops.attention.linear.kda_verify_gfx950_flydsl import (
     kda_verify_gfx950,
@@ -435,6 +436,11 @@ KDA_VERIFY_GFX950 = True
 KDA_VERIFY_GFX950_BLOCK_V = None
 
 
+def _is_gfx95_hip() -> bool:
+    hip = current_arch().hip
+    return hip is not None and hip.gcn_arch.startswith("gfx95")
+
+
 def fused_kda_conv_gating_verify(
     mixed_qkv: torch.Tensor,
     conv_weight: torch.Tensor,
@@ -589,6 +595,7 @@ def fused_kda_conv_gating_verify(
     if (
         KDA_VERIFY_GFX950
         and is_hip_runtime()
+        and _is_gfx95_hip()
         and cache_ring
         and intermediate_states_buffer is None
         and kda_verify_gfx950_supported(
