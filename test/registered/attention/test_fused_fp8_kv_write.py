@@ -169,6 +169,111 @@ class TestFusedFp8KvWrite(unittest.TestCase):
             "fused wrote into non-target V slots",
         )
 
+    def test_empty_swa_strided_and_hnd(self):
+        """Empty inputs no-op; SWA skips pre/post-remap negative slots, writes slot 0, and supports strided HND multi-block tiles."""
+        from sglang.kernels.ops.kvcache.cache_ops import launch_reshape_and_cache_flash
+
+        torch.manual_seed(0)
+        dev = "cuda"
+        # (9, 192) uses BLOCK_D=256, HEAD_BLOCK=8 -> 2 head programs with head and dim masks.
+        heads, dim, page_size = 9, 192, 16
+        slots = torch.tensor([0, -1, 1, 2], dtype=torch.int32, device=dev)
+        swa = torch.tensor([7, 17, -1, 0], dtype=torch.int32, device=dev)[1:]
+        k, v = (
+            torch.randn((4, heads, width * dim), dtype=torch.bfloat16, device=dev)[
+                ..., :dim
+            ]
+            for width in (2, 3)
+        )
+        cache = torch.full(
+            (3, 2, heads, page_size, dim), -7, dtype=torch.bfloat16, device=dev
+        ).transpose(2, 3)
+        expected = cache.clone()
+
+        launch_reshape_and_cache_flash(
+            k[:0], v[:0], cache[1:, 0], cache[1:, 1], slots[:0]
+        )
+        torch.testing.assert_close(cache, expected, rtol=0, atol=0)
+
+        launch_reshape_and_cache_flash(
+            k, v, cache[1:, 0], cache[1:, 1], slots, swa_slot_mapping=swa
+        )
+        for token, slot in enumerate((17, -1, -1, 0)):
+            if slot >= 0:
+                page, offset = divmod(slot, page_size)
+                expected[page + 1, 0, offset] = k[token]
+                expected[page + 1, 1, offset] = v[token]
+        torch.testing.assert_close(cache, expected, rtol=0, atol=0)
+
+    def test_fp8_saturation_and_independent_scales(self):
+        """FP8 E4M3 writes saturate out-of-range/inf values while preserving NaN across independent tensor and scalar K/V scales."""
+        from sglang.kernels.ops.kvcache.cache_ops import launch_reshape_and_cache_flash
+        from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
+
+        dev = "cuda"
+        limit = torch.finfo(fp8_dtype).max
+        k = torch.tensor(
+            [500.0, -500.0, torch.inf, -torch.inf, torch.nan, 1.0, -2.0, 128.0],
+            dtype=torch.bfloat16,
+            device=dev,
+        ).repeat(1, 1, 16)
+        v = -k
+        slots = torch.tensor([0], dtype=torch.int32, device=dev)
+        for k_scale, v_scale in (
+            (torch.tensor([0.5], device=dev), torch.tensor(0.25, device=dev)),
+            (torch.tensor(0.5, device="cpu"), None),
+            (None, 0.25),
+        ):
+            with self.subTest(k_scale=k_scale, v_scale=v_scale):
+                kc = torch.zeros_like(k[:, None], dtype=fp8_dtype)
+                vc = torch.zeros_like(kc)
+                launch_reshape_and_cache_flash(
+                    k, v, kc, vc, slots, k_scale=k_scale, v_scale=v_scale
+                )
+                for src, cache, scale in ((k, kc, k_scale), (v, vc, v_scale)):
+                    ref = src.float() if scale is None else src.float() / scale
+                    torch.testing.assert_close(
+                        cache[:, 0].float(),
+                        ref.clamp(-limit, limit),
+                        rtol=0,
+                        atol=0,
+                        equal_nan=True,
+                    )
+
+    def test_int32_slots_past_2gib(self):
+        """int32 slot indices past 2 GiB of KV storage write the target slot without int32 wraparound."""
+        from sglang.kernels.ops.kvcache.cache_ops import launch_reshape_and_cache_flash
+        from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
+
+        torch.manual_seed(0)
+        dev = "cuda"
+        heads, dim = 8, 128
+        row_bytes = 2 * heads * dim
+        high_slot = (1 << 31) // row_bytes + 1
+        pool_bytes = (high_slot + 2) * row_bytes
+        torch.cuda.empty_cache()
+        if torch.cuda.mem_get_info()[0] < pool_bytes + (512 << 20):
+            self.skipTest("Insufficient free GPU memory for the large KV cache")
+        pool = kc = vc = None
+        try:
+            pool = torch.empty(
+                (high_slot + 2, 2, heads, dim), dtype=torch.uint8, device=dev
+            )
+            for row in (0, 1, high_slot + 1):
+                pool[row].fill_(0xA5)
+            kc, vc = pool[1:].view(fp8_dtype).chunk(2, dim=1)
+            slots = torch.tensor([0, high_slot, -1], dtype=torch.int32, device=dev)
+            kv = torch.randint(-8, 9, (3, 2, heads, dim), device=dev).to(torch.bfloat16)
+            launch_reshape_and_cache_flash(kv[:, 0], kv[:, 1], kc, vc, slots)
+            for token, slot in enumerate((0, high_slot)):
+                torch.testing.assert_close(
+                    pool[slot + 1], kv[token].to(fp8_dtype).view(torch.uint8)
+                )
+            self.assertTrue(torch.all(pool[0] == 0xA5))
+        finally:
+            del kc, vc, pool
+            torch.cuda.empty_cache()
+
 
 class _StopForward(Exception):
     """Short-circuit forward_* after the KV write to skip the attention math."""
