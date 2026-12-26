@@ -24,6 +24,7 @@ from sglang.srt.parser.nemotron_parse_chat_template import (
     render_nemotron_parse_segments,
 )
 from sglang.srt.parser.template_detection import (
+    GLM53_NONE_EFFORT_FALLBACK,
     ReasoningToggleConfig,
     is_glm53_template,
 )
@@ -55,7 +56,9 @@ class PythonChatTemplate:
 # Matching what template detection derives from both models' Jinja source.
 _GLM53_FEATURES: Dict[str, Any] = dict(
     content_format="openai",
-    reasoning_config=ReasoningToggleConfig(special_case="always"),
+    reasoning_config=ReasoningToggleConfig(
+        special_case="always", none_effort_fallback=GLM53_NONE_EFFORT_FALLBACK
+    ),
     may_reorder_tool_results=True,
     supports_inline_system=True,
     reasoning_parser="glm45",

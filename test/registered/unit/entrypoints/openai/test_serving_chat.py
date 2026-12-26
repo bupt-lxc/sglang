@@ -448,6 +448,20 @@ class TestPythonChatTemplateSegments(CustomTestCase):
             use_cache=False,
         )[0]
 
+    def test_glm53_none_effort_renders_low(self):
+        """Always-on GLM-5.3 maps 'none' to 'low' and keeps </think> in tool EBNF."""
+        self.chat.template_manager.chat_template_name = None
+        self.chat.template_manager.reasoning_config = GLM53.reasoning_config
+        self.chat.tool_call_parser = "glm47"
+        self.chat.reasoning_parser = "glm45"
+        self.tokenizer.add_tokens(["Reasoning Effort: Low"])
+        request = _user_request(reasoning_effort="none", tools=[_WEATHER_TOOL])
+        result = self.chat._process_messages(request, is_multimodal=False)
+        self.assertEqual(request.reasoning_effort, "low")
+        self.assertIn("Reasoning Effort: Low", self.tokenizer.decode(result.prompt_ids))
+        self.assertEqual(result.tool_call_constraint[0], "full_assistant_ebnf")
+        self.assertIn("</think>", result.tool_call_constraint[1])
+
     def test_template_variables_encode_the_rendered_segments(self):
         with patch(
             "sglang.srt.entrypoints.openai.serving_chat.encode_prompt_segments",
@@ -4612,6 +4626,50 @@ class ServingChatTestCase(CustomTestCase):
         self.assertEqual(message.content, "\n\nThe answer is 42.\n")
 
     # ------------- reasoning config tests -------------
+    def test_harmony_none_effort_from_request_and_template_kwargs(self):
+        """Harmony normalizes 'none' to 'low' across both Chat effort inputs."""
+        self.tm.model_config.hf_config.model_type = "gpt_oss"
+        self.template_manager.chat_template_name = None
+        chat = OpenAIServingChat(self.tm, self.template_manager)
+        for effort, expected in (("none", "low"), ("high", "high")):
+            with self.subTest(effort=effort):
+                request = _user_request(reasoning_effort=effort)
+                chat._prepare_reasoning_effort(request)
+                self.assertEqual(request.reasoning_effort, expected)
+
+        request = _user_request(chat_template_kwargs={"reasoning_effort": "none"})
+        chat._prepare_reasoning_effort(request)
+        self.assertEqual(request.reasoning_effort, "low")
+        self.assertEqual(request.chat_template_kwargs["reasoning_effort"], "low")
+
+    def test_anthropic_disabled_thinking_respects_model_capabilities(self):
+        """Disabled thinking uses a declared fallback and preserves stop handling."""
+        from sglang.srt.entrypoints.anthropic.protocol import AnthropicMessagesRequest
+        from sglang.srt.entrypoints.anthropic.serving import AnthropicServing
+
+        request = AnthropicMessagesRequest(
+            model="x",
+            messages=[{"role": "user", "content": "Hi"}],
+            max_tokens=32,
+            thinking={"type": "disabled"},
+        )
+
+        def convert(parser, config):
+            self.tm.server_args.reasoning_parser = parser
+            self.template_manager.reasoning_config = config
+            chat = OpenAIServingChat(self.tm, self.template_manager)
+            return AnthropicServing(chat)._convert_to_chat_completion_request(request)
+
+        _, harmony = detect_reasoning_pattern("<|channel|>")
+        _, beam = detect_reasoning_pattern("<|channel|><rfl:parameter")
+        for parser, ignore_stop in (("gpt-oss", True), (None, False)):
+            with self.subTest(parser=parser):
+                converted = convert(parser, harmony)
+                self.assertEqual(converted.reasoning_effort, "low")
+                self.assertIs(converted.ignore_stop_in_reasoning, ignore_stop)
+        with self.assertRaisesRegex(ValueError, "cannot be disabled"):
+            convert("beam", beam)
+
     def test_get_reasoning_from_request_default_true_toggle(self):
         self.tm.server_args.reasoning_parser = "qwen3"
         self.chat.reasoning_parser = "qwen3"

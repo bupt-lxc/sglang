@@ -22,7 +22,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass, replace
-from typing import Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import jinja2
 import jinja2.ext
@@ -34,6 +34,9 @@ from sglang.srt.arg_groups.muse_spark_hook import muse_spark_chat_template_defau
 from sglang.srt.arg_groups.overrides import declare_resolution
 
 logger = logging.getLogger(__name__)
+
+HARMONY_NONE_EFFORT_FALLBACK = "low"
+GLM53_NONE_EFFORT_FALLBACK = "low"
 
 
 @dataclass(frozen=True)
@@ -74,10 +77,30 @@ class ReasoningToggleConfig:
     # Whether the template also applies default_effort to an explicit None.
     default_effort_covers_null: bool = False
     supports_low_effort: bool = True
+    none_effort_fallback: Optional[str] = None
 
     @property
     def always_on(self) -> bool:
         return self.special_case == "always"
+
+
+def resolve_none_effort_fallback(
+    reasoning_config: Optional[ReasoningToggleConfig], *, is_gpt_oss: bool = False
+) -> Optional[str]:
+    if (
+        reasoning_config is not None
+        and reasoning_config.none_effort_fallback is not None
+    ):
+        return reasoning_config.none_effort_fallback
+    return HARMONY_NONE_EFFORT_FALLBACK if is_gpt_oss else None
+
+
+def normalize_none_reasoning_effort(
+    effort: Any, none_effort_fallback: Optional[str]
+) -> Any:
+    if effort == "none" and none_effort_fallback is not None:
+        return none_effort_fallback
+    return effort
 
 
 class _GenerationTagExtension(jinja2.ext.Extension):
@@ -286,8 +309,15 @@ REASONING_MODE_RULES = (
         ),
     ),
     DetectionRule(
-        name="gpt_oss_channel_markers",
+        name="beam_channel_markers",
         value=ReasoningToggleConfig(special_case="always"),
+        predicate=lambda ctx: _is_beam(ctx),
+    ),
+    DetectionRule(
+        name="gpt_oss_channel_markers",
+        value=ReasoningToggleConfig(
+            special_case="always", none_effort_fallback=HARMONY_NONE_EFFORT_FALLBACK
+        ),
         predicate=lambda ctx: ctx.has_text("<|channel|>"),
     ),
     DetectionRule(
@@ -301,7 +331,9 @@ REASONING_MODE_RULES = (
     ),
     DetectionRule(
         name="glm53_always_think",
-        value=ReasoningToggleConfig(special_case="always"),
+        value=ReasoningToggleConfig(
+            special_case="always", none_effort_fallback=GLM53_NONE_EFFORT_FALLBACK
+        ),
         # GLM-5.3's generation prompt opens <think>, so the output carries no
         # opening tag; lambda because _is_glm53 is defined below.
         predicate=lambda ctx: _is_glm53(ctx),

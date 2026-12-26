@@ -47,6 +47,10 @@ from sglang.srt.entrypoints.openai.responses_adapters import (
     decode_reasoning_state,
     encode_custom_tool_input,
 )
+from sglang.srt.parser.template_detection import (
+    HARMONY_NONE_EFFORT_FALLBACK,
+    normalize_none_reasoning_effort,
+)
 from sglang.srt.utils import random_uuid
 from sglang.srt.utils.json_response import dumps_json, loads_json
 
@@ -56,8 +60,7 @@ REASONING_EFFORT = {
     "high": ReasoningEffort.HIGH,
     "medium": ReasoningEffort.MEDIUM,
     "low": ReasoningEffort.LOW,
-    # harmony has only these three, so outer tiers clamp inward. "none" is left
-    # out so it falls through to the harmony default.
+    # harmony has only these three, so outer tiers clamp inward.
     "minimal": ReasoningEffort.LOW,
     "xhigh": ReasoningEffort.HIGH,
     "max": ReasoningEffort.HIGH,
@@ -84,6 +87,9 @@ def get_system_message(
     if model_identity is not None:
         sys_msg_content = sys_msg_content.with_model_identity(model_identity)
     if reasoning_effort is not None:
+        reasoning_effort = normalize_none_reasoning_effort(
+            reasoning_effort, HARMONY_NONE_EFFORT_FALLBACK
+        )
         effort = REASONING_EFFORT.get(reasoning_effort)
         if effort is not None:
             sys_msg_content = sys_msg_content.with_reasoning_effort(effort)

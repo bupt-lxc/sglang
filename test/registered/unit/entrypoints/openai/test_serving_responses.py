@@ -12,7 +12,14 @@ from openai.types.responses import (
     ResponseOutputText,
     ResponseReasoningItem,
 )
-from openai_harmony import Author, Conversation, Message, Role, ToolNamespaceConfig
+from openai_harmony import (
+    Author,
+    Conversation,
+    Message,
+    ReasoningEffort,
+    Role,
+    ToolNamespaceConfig,
+)
 from pydantic import ValidationError
 from transformers.utils.chat_template_utils import _compile_jinja_template
 from utils import (
@@ -33,7 +40,11 @@ from sglang.srt.entrypoints.context import (
     SimpleContext,
     StreamingHarmonyContext,
 )
-from sglang.srt.entrypoints.harmony_utils import get_encoding, parse_remaining_state
+from sglang.srt.entrypoints.harmony_utils import (
+    get_encoding,
+    get_system_message,
+    parse_remaining_state,
+)
 from sglang.srt.entrypoints.openai import encoding_dsv32, serving_ergo
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionMessageGenericParam,
@@ -456,6 +467,33 @@ class InputMessageConstructionTestCase(CustomTestCase):
                     [item["type"] for item in serving.msg_store[response.id][1:]],
                     ["reasoning", "function_call"],
                 )
+
+    def test_harmony_none_effort_uses_low_instead_of_default(self):
+        """Harmony maps reasoning.effort='none' to LOW and keeps reasoning active."""
+        self.assertEqual(
+            get_system_message(reasoning_effort="none").content[0].reasoning_effort,
+            ReasoningEffort.LOW,
+        )
+        serving = make_serving()
+        serving.use_harmony = True
+        serving.reasoning_parser = "gpt-oss"
+        none_request = ResponsesRequest(
+            model="x", input="hi", reasoning={"effort": "none"}
+        )
+        self.assertEqual(
+            serving._construct_input_messages_with_harmony(none_request, None)[0]
+            .content[0]
+            .reasoning_effort,
+            ReasoningEffort.LOW,
+        )
+        self.assertTrue(serving._is_thinking_enabled_for_request(none_request))
+        default_request = ResponsesRequest(model="x", input="hi")
+        self.assertEqual(
+            serving._construct_input_messages_with_harmony(default_request, None)[0]
+            .content[0]
+            .reasoning_effort,
+            ReasoningEffort.MEDIUM,
+        )
 
     def test_harmony_instructions_are_rebuilt_for_each_request(self):
         serving = make_serving()

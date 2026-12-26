@@ -285,6 +285,14 @@ def _tiny_tokenizer(chat_template=None):
 
 
 class TestGlm53ChatTemplate(CustomTestCase):
+    def test_none_effort_falls_back_to_low(self):
+        """GLM-5.3 renderers map reasoning_effort='none' to 'Low', never 'Max'."""
+        for render in (render_glm53, render_glm53_flash):
+            with self.subTest(render=render.__name__):
+                self.assertIn(
+                    "Reasoning Effort: Low", render([], reasoning_effort="none")
+                )
+
     def test_renders_like_the_jinja_templates(self):
         for name, (kwargs, text_prompt, flash_prompt) in CASES.items():
             with self.subTest(case=name, model="GLM-5.3"):

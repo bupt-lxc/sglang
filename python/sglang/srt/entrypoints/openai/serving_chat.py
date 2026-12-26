@@ -186,6 +186,8 @@ from sglang.srt.parser.response_template import (
 from sglang.srt.parser.template_detection import (
     detect_inline_system_support,
     is_qwen4_checkpoint,
+    normalize_none_reasoning_effort,
+    resolve_none_effort_fallback,
 )
 from sglang.srt.sampling.sampling_params import (
     ANSWER_FRAME_OFF,
@@ -2536,6 +2538,28 @@ class OpenAIServingChat(OpenAIServingBase):
             and not processed_messages.modalities
         )
 
+    def _none_effort_fallback(self) -> Optional[str]:
+        return resolve_none_effort_fallback(
+            self.template_manager.reasoning_config, is_gpt_oss=self.is_gpt_oss
+        )
+
+    def _normalize_none_reasoning_effort(self, request: ChatCompletionRequest) -> None:
+        fallback = self._none_effort_fallback()
+        if fallback is None:
+            return
+        request.reasoning_effort = normalize_none_reasoning_effort(
+            request.reasoning_effort, fallback
+        )
+        template_kwargs = request.chat_template_kwargs
+        if (
+            template_kwargs is not None
+            and template_kwargs.get("reasoning_effort") == "none"
+        ):
+            request.chat_template_kwargs = {
+                **template_kwargs,
+                "reasoning_effort": fallback,
+            }
+
     def _prepare_reasoning_effort(self, request: ChatCompletionRequest) -> None:
         reasoning_effort = None
         # Qwen4 and mistral-common resolve the field and kwargs together in
@@ -2562,13 +2586,9 @@ class OpenAIServingChat(OpenAIServingBase):
             ):
                 template_kwargs.pop("reasoning_effort", None)
 
-        if self.is_gpt_oss and reasoning_effort == "none":
-            raise ValueError(
-                f"Harmony does not support reasoning effort {reasoning_effort}"
-            )
-
         if reasoning_effort is not None:
             request.reasoning_effort = reasoning_effort
+        self._normalize_none_reasoning_effort(request)
 
     def _convert_to_internal_request(
         self,
@@ -3361,12 +3381,20 @@ class OpenAIServingChat(OpenAIServingBase):
                         )
                 if tool_call_constraint is None:
                     if parser.uses_full_assistant_constraint():
-                        enable_thinking = (request.chat_template_kwargs or {}).get(
-                            "enable_thinking"
-                        )
-                        constraint_thinking_mode = (
-                            True if enable_thinking is None else bool(enable_thinking)
-                        )
+                        config = self.template_manager.reasoning_config
+                        if self.template_manager.force_reasoning or (
+                            config is not None and config.always_on
+                        ):
+                            constraint_thinking_mode = True
+                        else:
+                            enable_thinking = (request.chat_template_kwargs or {}).get(
+                                "enable_thinking"
+                            )
+                            constraint_thinking_mode = (
+                                True
+                                if enable_thinking is None
+                                else bool(enable_thinking)
+                            )
                     else:
                         constraint_thinking_mode = xgrammar_reasoning
                     tool_call_constraint = self._tool_call_constraint(
@@ -3530,6 +3558,7 @@ class OpenAIServingChat(OpenAIServingBase):
         effort = (request.chat_template_kwargs or {}).get("reasoning_effort")
         if effort is not None and request.reasoning_effort is None:
             request.reasoning_effort = effort
+        self._normalize_none_reasoning_effort(request)
 
         if self.is_minimax_m3:
             _normalize_minimax_m3_request(request)
@@ -5326,10 +5355,9 @@ class OpenAIServingChat(OpenAIServingBase):
     ) -> None:
         """Force the request into the requested reasoning-on/off mode.
 
-        Mirrors the read-side logic in ``_get_reasoning_from_request``;
-        the two must stay in sync. Always-on models cannot be disabled,
-        so explicit ``enabled=False`` raises rather than silently leaving
-        reasoning on.
+        Mirrors ``_get_reasoning_from_request``. Always-on models fall back to
+        ``none_effort_fallback`` on ``enabled=False`` when declared, and raise
+        otherwise.
         """
         if not self.reasoning_parser:
             if enabled:
@@ -5337,6 +5365,8 @@ class OpenAIServingChat(OpenAIServingBase):
                     "Anthropic thinking is not supported for models without "
                     "a reasoning parser"
                 )
+            if (fallback := self._none_effort_fallback()) is not None:
+                request.reasoning_effort = fallback
             return
 
         if self.reasoning_parser == "hunyuan":
@@ -5394,6 +5424,11 @@ class OpenAIServingChat(OpenAIServingBase):
         )
         if is_always_on:
             if not enabled:
+                if (fallback := self._none_effort_fallback()) is not None:
+                    request.reasoning_effort = fallback
+                    if request._is_anthropic_messages:
+                        request.ignore_stop_in_reasoning = True
+                    return
                 raise ValueError(
                     f"Reasoning parser '{self.reasoning_parser}' is always-on "
                     f"and cannot be disabled via Anthropic thinking"

@@ -141,6 +141,10 @@ from sglang.srt.parser.response_template import (
     ResponseTemplateToolDetector,
     grammar_holds_calls,
 )
+from sglang.srt.parser.template_detection import (
+    normalize_none_reasoning_effort,
+    resolve_none_effort_fallback,
+)
 from sglang.srt.runtime_context import get_disagg, get_serving
 from sglang.srt.sampling.sampling_params import (
     set_request_reasoning_end_token_ids,
@@ -1619,6 +1623,13 @@ class OpenAIServingResponses(OpenAIServingChat):
     def _is_thinking_enabled_for_request(self, request: ResponsesRequest) -> bool:
         if not self.reasoning_parser:
             return False
+        config = self.template_manager.reasoning_config
+        if (
+            self.use_harmony
+            or self.template_manager.force_reasoning
+            or (config is not None and config.always_on)
+        ):
+            return True
         # an explicit toggle wins; the key differs by family (enable_thinking vs thinking).
         ctk = request.chat_template_kwargs or {}
         thinking_toggles = (ctk.get("enable_thinking"), ctk.get("thinking"))
@@ -1629,9 +1640,6 @@ class OpenAIServingResponses(OpenAIServingChat):
         effort = request.reasoning.effort if request.reasoning is not None else None
         if self.reasoning_parser == "hunyuan":
             return effort not in (None, "none", "no_think")
-        if self.template_manager.force_reasoning:
-            return True
-        config = self.template_manager.reasoning_config
         if config is None:
             # Parser-only models (DeepSeek-R1, …) carry the thinking default in
             # the detector itself.
@@ -1646,8 +1654,6 @@ class OpenAIServingResponses(OpenAIServingChat):
             if mode in ("explicit_thinking", "explicit_enable_thinking"):
                 return False
             return False
-        if config.special_case == "always":
-            return True
         if config.special_case == "mistral":
             return effort is not None and effort != "none"
         if config.toggle_param is None or config.default_enabled is None:
@@ -2732,7 +2738,12 @@ class OpenAIServingResponses(OpenAIServingChat):
         prev_response: Optional[ResponsesResponse],
     ) -> list[OpenAIMessage]:
         messages: list[OpenAIMessage] = []
-        reasoning_effort = request.reasoning.effort if request.reasoning else None
+        reasoning_effort = normalize_none_reasoning_effort(
+            request.reasoning.effort if request.reasoning else None,
+            resolve_none_effort_fallback(
+                self.template_manager.reasoning_config, is_gpt_oss=self.use_harmony
+            ),
+        )
         tool_types = [tool.type for tool in request.tools]
         enable_browser = (
             any(t in tool_types for t in ("web_search", "web_search_preview"))

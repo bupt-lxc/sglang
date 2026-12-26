@@ -2,7 +2,8 @@
 """Python version of the GLM-5.3 and GLM-5.3-Flash chat templates.
 
 The two templates are the same apart from the multimodal block, so a single
-renderer serves both. The output is byte-identical to the Jinja templates.
+renderer serves both. The output is byte-identical to the Jinja templates,
+except ``reasoning_effort="none"`` falls back to ``"low"`` instead of ``"max"``.
 Where a template fails on malformed input, the renderer fails at the same
 point, raising ``ValueError`` for Jinja's ``UndefinedError`` and the very
 ``TypeError`` Jinja would raise, so the serving layer answers both with 400
@@ -16,6 +17,11 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from typing import Any, Optional
+
+from sglang.srt.parser.template_detection import (
+    GLM53_NONE_EFFORT_FALLBACK,
+    normalize_none_reasoning_effort,
+)
 
 _UNDEFINED = object()
 
@@ -315,6 +321,9 @@ def _render(
     reasoning_content: Any,
     multimodal: bool,
 ) -> list[str]:
+    reasoning_effort = normalize_none_reasoning_effort(
+        reasoning_effort, GLM53_NONE_EFFORT_FALLBACK
+    )
     effective_reasoning_effort = (
         reasoning_effort if reasoning_effort in ("low", "high") else "max"
     )
