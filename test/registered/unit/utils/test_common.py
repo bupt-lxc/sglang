@@ -16,6 +16,7 @@ from sglang.srt.utils.device import (
     _get_device_sm_via_nvml,
     async_h2d_tensor,
     is_cuda,
+    is_gfx11_supported,
     is_gfx95_supported,
     is_gfx115_supported,
     is_gfx942_supported,
@@ -276,6 +277,7 @@ class TestHipProbes(CustomTestCase):
 
     PROBES = (
         is_hip,
+        is_gfx11_supported,
         is_gfx95_supported,
         is_gfx115_supported,
         is_gfx942_supported,
@@ -294,18 +296,19 @@ class TestHipProbes(CustomTestCase):
             mock.patch.object(torch.cuda, "get_device_properties") as props,
         ):
             for arch, expected in (
-                ("gfx942:sramecc+:xnack-", is_gfx942_supported),
-                ("gfx950:sramecc+:xnack-", is_gfx95_supported),
-                ("gfx1150", is_gfx115_supported),
-                ("gfx1151", is_gfx115_supported),
-                ("gfx1250", is_gfx1250_supported),
-                ("gfx1100", None),
+                ("gfx942:sramecc+:xnack-", (is_gfx942_supported,)),
+                ("gfx950:sramecc+:xnack-", (is_gfx95_supported,)),
+                ("gfx1150", (is_gfx115_supported, is_gfx11_supported)),
+                ("gfx1151", (is_gfx115_supported, is_gfx11_supported)),
+                ("gfx1250", (is_gfx1250_supported,)),
+                ("gfx1100:sramecc-:xnack-", (is_gfx11_supported,)),
+                ("gfx1030", ()),
             ):
                 props.return_value.gcnArchName = arch
                 for probe in self.PROBES[1:]:
                     probe.cache_clear()
                     with self.subTest(arch=arch, probe=probe.__name__):
-                        self.assertEqual(probe(), probe is expected)
+                        self.assertEqual(probe(), probe in expected)
 
     def test_returns_false_without_querying_the_device(self):
         def boom(device):

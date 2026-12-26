@@ -10,12 +10,17 @@ import triton.language as tl
 
 from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
 from sglang.kernels.ops.attention.fla.op import exp, safe_exp
-from sglang.kernels.ops.attention.fla.utils import check_shared_mem, is_nvidia_hopper
+from sglang.kernels.ops.attention.fla.utils import (
+    check_shared_mem,
+    default_chunk_num_stages,
+    is_nvidia_hopper,
+)
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-from sglang.srt.utils import is_gfx115_supported
+from sglang.srt.utils import is_gfx11_supported
 
 BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
 NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8]
+_CHUNK_O_NUM_STAGES = default_chunk_num_stages(2)
 
 
 # @triton.autotune(
@@ -235,7 +240,7 @@ def _use_grouped_three_head(
     total_chunks: int,
 ) -> bool:
     return (
-        is_gfx115_supported()
+        is_gfx11_supported()
         and chunk_size == 64
         and cu_seqlens is not None
         and g is not None
@@ -329,6 +334,6 @@ def chunk_fwd_o(
             output_indices=output_indices,
             HAS_OUTPUT_INDICES=output_indices is not None,
             num_warps=4,
-            num_stages=2,
+            num_stages=_CHUNK_O_NUM_STAGES,
         )
     return o

@@ -9,7 +9,10 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
-from sglang.srt.utils import is_gfx115_supported
+from sglang.kernels.ops.attention.fla.utils import default_chunk_num_stages
+from sglang.srt.utils import is_gfx11_supported
+
+_WY_NUM_STAGES = default_chunk_num_stages(3)
 
 
 # @triton.autotune(
@@ -123,7 +126,7 @@ def recompute_w_u_fwd(
     BV = 64
     u = torch.empty_like(v)
     w = k.new_empty(B, T, H, K)
-    head_major = is_gfx115_supported()
+    head_major = is_gfx11_supported()
     recompute_w_u_fwd_kernel[(B * H, NT) if head_major else (NT, B * H)](
         HEAD_MAJOR=head_major,
         k=k,
@@ -145,7 +148,7 @@ def recompute_w_u_fwd(
         BV=BV,
         IS_VARLEN=cu_seqlens is not None,
         num_warps=4,
-        num_stages=3,
+        num_stages=_WY_NUM_STAGES,
     )
     return w, u
 

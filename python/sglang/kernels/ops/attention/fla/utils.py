@@ -15,6 +15,7 @@ import torch
 import triton
 from packaging import version
 
+from sglang.srt.utils import is_gfx11_supported
 from sglang.srt.utils.common import torch_release
 
 logger = logging.getLogger(__name__)
@@ -343,6 +344,40 @@ def check_shared_mem(arch: str = "none", tensor_idx: int = 0) -> bool:
         return max_shared_memory >= Backend.get_shared_memory(arch)
     except Exception:
         return False
+
+
+# 64 KiB shared memory / LDS limit per CU/SM; multi-stage pipelining overflows or halves occupancy.
+LOW_SHARED_MEM_BYTES = 65536
+
+
+@lru_cache(maxsize=None)
+def is_low_shared_mem(tensor_idx: int = 0) -> bool:
+    try:
+        device_shared_mem_list = get_all_max_shared_mem()
+        if tensor_idx < 0 or tensor_idx >= len(device_shared_mem_list):
+            return False
+        max_shared_memory = device_shared_mem_list[tensor_idx]
+        return 0 < max_shared_memory <= LOW_SHARED_MEM_BYTES
+    except Exception:
+        return False
+
+
+def default_chunk_num_stages(default: int = 2, tensor_idx: int = 0) -> int:
+    # RDNA3/3.5 (wave32, 64 KiB LDS) loses occupancy or overflows at >=2 stages;
+    # other 64 KiB LDS GPUs (e.g. CDNA3) keep up to 2 stages for pipelining.
+    if is_gfx11_supported():
+        return min(default, 1)
+    if is_low_shared_mem(tensor_idx):
+        return min(default, 2)
+    return default
+
+
+def default_recurrent_num_stages(default: int = 3, tensor_idx: int = 0) -> int:
+    return min(default, 2) if is_low_shared_mem(tensor_idx) else default
+
+
+def autotune_num_stages(tensor_idx: int = 0) -> list[int]:
+    return [1, 2] if is_low_shared_mem(tensor_idx) else [2, 3, 4]
 
 
 if torch_release >= (2, 4):

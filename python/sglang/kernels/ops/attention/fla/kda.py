@@ -28,7 +28,9 @@ from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
 from sglang.kernels.ops.attention.fla.op import exp, exp2, log
 from sglang.kernels.ops.attention.fla.utils import (
     autotune_cache_kwargs,
+    autotune_num_stages,
     check_shared_mem,
+    default_recurrent_num_stages,
     is_intel,
     is_nvidia,
 )
@@ -40,6 +42,8 @@ if is_intel:
 
 
 BS_LIST = [32, 64] if check_shared_mem() else [16, 32]
+_RECURRENT_NUM_STAGES = default_recurrent_num_stages(3)
+_AUTOTUNE_NUM_STAGES = autotune_num_stages()
 
 # Convert natural-log gates to log2 space before the exp2-based chunk kernels.
 # log2(e) rounded to fp32, matching flash-linear-attention.
@@ -101,7 +105,7 @@ def fused_recurrent_kda_fwd(
     BK, BV = next_power_of_2(K), min(next_power_of_2(V), 8)
     NK, NV = cdiv(K, BK), cdiv(V, BV)
     assert NK == 1, "NK > 1 is not supported yet"
-    num_stages = 3
+    num_stages = _RECURRENT_NUM_STAGES
     num_warps = 1
 
     o = q.new_empty(NK, *v.shape)
@@ -242,7 +246,7 @@ def rms_norm_gated(
         triton.Config({"BK": BK}, num_warps=num_warps, num_stages=num_stages)
         for BK in [32, 64]
         for num_warps in [1, 2, 4, 8]
-        for num_stages in [2, 3, 4]
+        for num_stages in _AUTOTUNE_NUM_STAGES
     ],
     key=["BC", "IS_VARLEN"],
 )
@@ -614,7 +618,7 @@ _RECOMPUTE_W_U_CONFIGS = [
     for BK in [64, 128]
     for BV in [64, 128]
     for num_warps in [2, 4, 8]
-    for num_stages in [2, 3, 4]
+    for num_stages in _AUTOTUNE_NUM_STAGES
 ]
 
 recompute_w_u_fwd_kernel = triton.autotune(
@@ -725,7 +729,7 @@ def recompute_w_u_fwd(
         for BK in [32, 64]
         for BV in [64, 128]
         for num_warps in [2, 4, 8]
-        for num_stages in [2, 3, 4]
+        for num_stages in _AUTOTUNE_NUM_STAGES
     ],
     key=["BT", "IS_VARLEN"],
 )

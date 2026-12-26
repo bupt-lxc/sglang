@@ -9,8 +9,14 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.fla.op import exp
-from sglang.kernels.ops.attention.fla.utils import has_packed_slots, input_guard
+from sglang.kernels.ops.attention.fla.utils import (
+    default_recurrent_num_stages,
+    has_packed_slots,
+    input_guard,
+)
 from sglang.srt.utils import is_cuda
+
+_RECURRENT_NUM_STAGES = default_recurrent_num_stages(3)
 
 
 @triton.jit(do_not_specialize=["T"])
@@ -142,7 +148,7 @@ def fused_recurrent_gated_delta_rule_fwd(
     BK, BV = triton.next_power_of_2(K), min(triton.next_power_of_2(V), 32)
     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
     assert NK == 1, "NK > 1 is not supported yet"
-    num_stages = 3
+    num_stages = _RECURRENT_NUM_STAGES
     num_warps = 1
 
     o = q.new_empty(NK, *v.shape)
@@ -375,7 +381,7 @@ def fused_recurrent_gated_delta_rule_packed_decode(
         and torch.cuda.get_device_capability(mixed_qkv.device)[0] == 10
     )
     BV = min(triton.next_power_of_2(V), 8 if use_small_value_tile else 32)
-    num_stages = 3
+    num_stages = _RECURRENT_NUM_STAGES
     num_warps = 1
 
     stride_mixed_qkv_tok = mixed_qkv.stride(0)
@@ -716,7 +722,7 @@ def fused_recurrent_kda_packed_decode(
             f"Packed decode kernel only supports NK=1 (got K={K}, BK={BK})."
         )
     BV = min(triton.next_power_of_2(V), _kda_packed_decode_value_tile(initial_state))
-    num_stages = 3
+    num_stages = _RECURRENT_NUM_STAGES
     num_warps = 1
 
     stride_mixed_qkv_tok = mixed_qkv.stride(0)
@@ -1131,7 +1137,7 @@ def fused_recurrent_gated_delta_rule_update_fwd(
     BK, BV = triton.next_power_of_2(K), min(triton.next_power_of_2(V), 8)
     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
     assert NK == 1, "NK > 1 is not supported yet"
-    num_stages = 3
+    num_stages = _RECURRENT_NUM_STAGES
     num_warps = 1
 
     if disable_output_calculation:

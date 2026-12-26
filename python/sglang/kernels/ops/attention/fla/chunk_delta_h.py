@@ -17,6 +17,7 @@ from sglang.kernels.ops.attention.fla.index import (
 from sglang.kernels.ops.attention.fla.op import exp, exp2, safe_exp
 from sglang.kernels.ops.attention.fla.utils import (
     autotune_cache_kwargs,
+    default_chunk_num_stages,
     is_nvidia_hopper,
 )
 
@@ -24,7 +25,9 @@ NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8, 16]
 CHUNK_SIZE = 64
 GDN_CHUNK_H_BV = int(os.getenv("SGLANG_GDN_CHUNK_H_BV", "32"))
 GDN_CHUNK_H_NUM_WARPS = int(os.getenv("SGLANG_GDN_CHUNK_H_NUM_WARPS", "4"))
-GDN_CHUNK_H_NUM_STAGES = int(os.getenv("SGLANG_GDN_CHUNK_H_NUM_STAGES", "2"))
+GDN_CHUNK_H_NUM_STAGES = int(
+    os.getenv("SGLANG_GDN_CHUNK_H_NUM_STAGES", str(default_chunk_num_stages(2)))
+)
 
 
 def _chunk_count_bucket(num_chunks: int) -> int:
