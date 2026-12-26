@@ -21,6 +21,40 @@ def fpval_to_key(x):
     return x ^ tl.where((x & tm) != 0, fm, tm)
 
 
+# Negative NaNs key below -inf padding under fpval_to_key;
+# mask by dtype first (x != x can fold; uint16 conflates fp16/bf16).
+@triton.jit
+def _sanitize_nan_for_topk(
+    x, x_dtype: tl.constexpr, x_utype: tl.constexpr, valid_mask=None
+):
+    u = x.to(x_utype, bitcast=True)
+    if x_dtype == tl.float32:
+        abs_mask_bits: tl.constexpr = 0x7FFFFFFF
+        exp_mask_bits: tl.constexpr = 0x7F800000
+        neg_inf_bits: tl.constexpr = 0xFF800000
+    elif x_dtype == tl.bfloat16:
+        abs_mask_bits: tl.constexpr = 0x7FFF
+        exp_mask_bits: tl.constexpr = 0x7F80
+        neg_inf_bits: tl.constexpr = 0xFF80
+    elif x_dtype == tl.float16:
+        abs_mask_bits: tl.constexpr = 0x7FFF
+        exp_mask_bits: tl.constexpr = 0x7C00
+        neg_inf_bits: tl.constexpr = 0xFC00
+    elif x_dtype == tl.float8e5:
+        abs_mask_bits: tl.constexpr = 0x7F
+        exp_mask_bits: tl.constexpr = 0x7C
+        neg_inf_bits: tl.constexpr = 0xFC
+    else:
+        tl.static_assert(False, "unsupported floating-point dtype")
+    abs_mask = tl.full(u.shape, abs_mask_bits, dtype=x_utype)
+    exp_mask = tl.full(u.shape, exp_mask_bits, dtype=x_utype)
+    neg_inf = tl.full(u.shape, neg_inf_bits, dtype=x_utype)
+    is_nan = (u & abs_mask) > exp_mask
+    if valid_mask is not None:
+        return tl.where(valid_mask & ~is_nan, u, neg_inf)
+    return tl.where(is_nan, neg_inf, u)
+
+
 @triton.jit
 def key_to_fpval(x):
     tm, fm = get_topmask_and_fullmask(x)
@@ -77,7 +111,9 @@ def _streaming_topk_kernel(
     # First masked iteration
     x_ptrs = x_ptr + offs_m[:, None] * stride_xm + offs_x_n[None, :]
     x = tl.load(x_ptrs, mask=(mask_m[:, None] & mask_n[None, :]), other=float("-inf"))
-    x = fpval_to_key(x.to(x_utype, bitcast=True))
+    # Pass mask_n so fp8e5 padding gets exact -inf (0xFC); tl.load saturates -inf to 0xFB.
+    x = _sanitize_nan_for_topk(x, x_dtype, x_utype, mask_n[None, :])
+    x = fpval_to_key(x)
     x = (x.to(x_ultype) << 16) | indx_to_key(offs_x_n, N_PAD)[None, :]
     acc = tl.topk(x, K_POW2, dim=1)
 
@@ -87,7 +123,8 @@ def _streaming_topk_kernel(
         x_ptrs -= BLOCK_SIZE_N
         offs_x_n -= BLOCK_SIZE_N
         x = tl.load(x_ptrs, mask=mask_m[:, None], other=float("-inf"))
-        x = fpval_to_key(x.to(x_utype, bitcast=True))
+        x = _sanitize_nan_for_topk(x, x_dtype, x_utype)
+        x = fpval_to_key(x)
         x = (x.to(x_ultype) << 16) | indx_to_key(offs_x_n, N_PAD)[None, :]
         acc = tl.maximum(acc, tl.topk(x, K_POW2, dim=1))
 

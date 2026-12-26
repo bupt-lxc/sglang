@@ -15,8 +15,13 @@ register_amd_ci(est_time=10, stage="base-a-jit-kernel-unit", runner_config="amd"
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a GPU")
 
 
-def _neg_nan():
-    return torch.tensor(0xFFC00000 - (1 << 32), dtype=torch.int32).view(torch.float32)
+def _neg_nan(dtype=torch.float32, device=None):
+    bits, bit_dtype = {
+        torch.float32: (0xFFC00000 - (1 << 32), torch.int32),
+        torch.bfloat16: (0xFFC0 - (1 << 16), torch.int16),
+        torch.float16: (0xFE00 - (1 << 16), torch.int16),
+    }[dtype]
+    return torch.tensor(bits, dtype=bit_dtype, device=device).view(dtype)
 
 
 @pytest.mark.parametrize("bad", ["neg_nan_row", "inf_minus_inf"])
@@ -54,6 +59,32 @@ def test_sigmoid_gate_ids_stay_in_range(n):
     assert ((ids >= 0) & (ids < n)).all(), ids[2].tolist()
     ref = (torch.sigmoid(logits[[0, 1, 3], :n]) + bias).topk(6, dim=-1).indices
     assert torch.equal(ids[[0, 1, 3]].long().sort(-1).values, ref.sort(-1).values)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "n"),
+    [
+        (torch.float32, 258),
+        (torch.bfloat16, 258),
+        (torch.float16, 258),
+        (torch.float32, 10),
+    ],
+)
+def test_gate_topk_negative_nan_ids_stay_in_range(dtype, n):
+    """Negative-NaN rows must not select padded columns (id >= n), while finite rows match torch.topk."""
+    from sglang.kernels.ops.moe.gate_topk import gate_topk
+
+    pos = torch.arange(n, device="cuda", dtype=torch.float32).to(dtype)
+    pos[-1] = torch.finfo(dtype).max
+    neg = torch.arange(-n, 0, device="cuda", dtype=torch.float32).to(dtype)
+    nan_row = _neg_nan(dtype=dtype, device="cuda").expand(n)
+    x = torch.stack([pos, nan_row, neg])
+    values, ids = gate_topk(x, 6)
+    assert ((ids >= 0) & (ids < n)).all(), ids[1].tolist()
+    finite_rows = [0, 2]
+    ref_values, ref_ids = torch.topk(x[finite_rows], 6, dim=-1)
+    assert torch.equal(ids[finite_rows].long(), ref_ids)
+    assert torch.equal(values[finite_rows], ref_values)
 
 
 if __name__ == "__main__":
