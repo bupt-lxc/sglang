@@ -13,7 +13,7 @@ from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.runtime_context import get_context, get_flags
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd")
 
@@ -143,6 +143,86 @@ class TestFp8MoeTritonRunnerWithAiter(CustomTestCase):
         # The layout matters to the Triton kernel: fed AITER's, it is not even close.
         error = (aiter_layout.float() - reference.float()).abs().mean()
         self.assertGreater(error / reference.float().abs().mean(), 0.5)
+
+
+@unittest.skipUnless(is_hip(), "requires ROCm/HIP")
+class TestFp8MoeAiterScale1AndBias(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(
+            published_topology(device="cuda", moe_runner_backend="triton")
+        )
+
+    def _build_layer(
+        self,
+        *,
+        intermediate_size=256,
+        use_hip_int4=False,
+        use_mxfp8=False,
+        with_bias=False,
+    ):
+        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+        from sglang.srt.layers.quantization.fp8 import Fp8Config
+
+        config = Fp8Config(
+            is_checkpoint_fp8_serialized=True,
+            use_mxfp8=use_mxfp8,
+        )
+        with (
+            patch(f"{MODULE}._use_aiter", True),
+            patch(f"{MODULE}._use_hip_int4", use_hip_int4),
+        ):
+            return FusedMoE(
+                num_experts=EXPERTS,
+                hidden_size=HIDDEN,
+                intermediate_size=intermediate_size,
+                layer_id=0,
+                top_k=1,
+                params_dtype=torch.bfloat16,
+                quant_config=config,
+                with_bias=with_bias,
+                gemm1_alpha=1.702 if use_mxfp8 else None,
+            )
+
+    def test_create_weights_scale1_matches_w13_width(self):
+        """ROCm per-column w13_weight_scale1 must match w13_weight's row count
+        whether w13_weight is AITER-padded or unpadded INT4."""
+        for use_hip_int4, expected_width in ((False, 3072), (True, 2880)):
+            with self.subTest(use_hip_int4=use_hip_int4):
+                layer = self._build_layer(
+                    intermediate_size=1440,
+                    use_hip_int4=use_hip_int4,
+                )
+                self.assertEqual(layer.w13_weight.shape[1], expected_width)
+                self.assertEqual(
+                    layer.w13_weight_scale1.shape[1], layer.w13_weight.shape[1]
+                )
+
+    def test_maybe_get_hip_aiter_quant_info_forwards_biases(self):
+        """AITER quant info must forward w13/w2 biases when with_bias is True
+        and leave them None when with_bias is False."""
+        cases = [("per_token", False, True), ("per_token", False, False)]
+        try:
+            from aiter import ActivationType  # noqa: F401
+            from aiter.ops.flydsl.moe_common import GateMode  # noqa: F401
+        except ImportError:
+            pass
+        else:
+            cases.append(("mxfp8", True, True))
+
+        for name, use_mxfp8, with_bias in cases:
+            with self.subTest(quantization=name, with_bias=with_bias):
+                layer = self._build_layer(use_mxfp8=use_mxfp8, with_bias=with_bias)
+                with patch(f"{MODULE}._use_aiter", True):
+                    quant_info = layer.quant_method.maybe_get_hip_aiter_quant_info(
+                        layer
+                    )
+                expected_b13 = layer.w13_weight_bias if with_bias else None
+                expected_b2 = layer.w2_weight_bias if with_bias else None
+                self.assertIs(quant_info.b13, expected_b13)
+                self.assertIs(quant_info.b2, expected_b2)
 
 
 if __name__ == "__main__":

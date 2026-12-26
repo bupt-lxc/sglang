@@ -2363,7 +2363,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 w13_weight_scale1 = torch.nn.Parameter(
                     torch.ones(
                         num_experts,
-                        w13_num_shards * intermediate_size_per_partition,
+                        w13_weight.shape[1],
                         dtype=torch.float32,
                     ),
                     requires_grad=False,
@@ -2505,6 +2505,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             **extra_weight_attrs,
         )
         _rocm_triton_expert_layout = False
+        self.with_bias = with_bias
 
         if (
             not self.is_fp4_expert
@@ -3833,7 +3834,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         # instead we adjust half of INT4 w13_weight_scale1 numbers
         assert layer.w13_weight_scale is not None
         w13_num_shards = 2 if layer.moe_runner_config.is_gated else 1
-        shard_size = layer.intermediate_size_per_partition
+        shard_size = layer.w13_weight_scale1.shape[1] // w13_num_shards
         max_w13_scales = layer.w13_weight_scale.max(dim=1).values
         for expert_id in range(layer.num_local_experts):
             start = 0
@@ -4442,6 +4443,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
         w13_weight = layer.w13_weight
         w2_weight = layer.w2_weight
+        b13 = layer.w13_weight_bias if self.with_bias else None
+        b2 = layer.w2_weight_bias if self.with_bias else None
 
         if self.use_mxfp8:
             gemm1_alpha = self.moe_runner_config.gemm1_alpha
@@ -4459,6 +4462,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 quant_type=AiterQuantType.PER_1X32,
                 w13_scale=layer.w13_weight_scale_inv,
                 w2_scale=layer.w2_weight_scale_inv,
+                b13=b13,
+                b2=b2,
                 expert_mask=layer.dispatcher.expert_mask_gpu if _use_aiter else None,
                 swiglu_limit=self.moe_runner_config.swiglu_limit
                 or self.moe_runner_config.gemm1_clamp_limit
@@ -4520,6 +4525,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             quant_type=quant_type,
             w13_scale=w13_scale,
             w2_scale=w2_scale,
+            b13=b13,
+            b2=b2,
             expert_mask=layer.dispatcher.expert_mask_gpu if _use_aiter else None,
             swiglu_limit=swiglu_limit,
             hidden_pad=getattr(layer, "hidden_pad", 0),
