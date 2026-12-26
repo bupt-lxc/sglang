@@ -127,7 +127,9 @@ def _global_lse(
     maxes = tl.load(max_ptr + row * NUM_BLOCKS + blocks, mask=mask, other=float("-inf"))
     sumexps = tl.load(sumexp_ptr + row * NUM_BLOCKS + blocks, mask=mask, other=0.0)
     global_max = tl.max(maxes, axis=0)
-    return global_max + tl.log(tl.sum(sumexps * tl.exp(maxes - global_max)))
+    ref = tl.where(global_max > float("-inf"), global_max, 0.0)
+    total = tl.sum(sumexps * tl.exp(maxes - ref))
+    return tl.where(total != total, float("nan"), global_max + tl.log(total))
 
 
 @triton.jit
@@ -184,11 +186,12 @@ def _stats_kernel(
             / d_temp
         )
         d_max = tl.max(d, axis=0)
+        # Keep exp(d - d_ref) active so all-NaN tiles propagate NaN past -inf padding.
+        d_ref = tl.where(d_max > float("-inf"), d_max, 0.0)
+        d_sumexp = tl.sum(tl.exp(d - d_ref))
+        d_max = tl.where(d_sumexp != d_sumexp, float("nan"), d_max)
         tl.store(d_max_ptr + row * NUM_BLOCKS + block_idx, d_max)
-        tl.store(
-            d_sumexp_ptr + row * NUM_BLOCKS + block_idx,
-            tl.where(d_max > float("-inf"), tl.sum(tl.exp(d - d_max)), 0.0),
-        )
+        tl.store(d_sumexp_ptr + row * NUM_BLOCKS + block_idx, d_sumexp)
 
 
 @triton.jit
@@ -332,24 +335,28 @@ def _resample_kernel(
     )
     if is_bonus:
         residual = t
-    else:
-        rejected = tl.load(candidates_ptr + req * candidates_stride + r + 1)
-        if HAS_DRAFT_LOGITS:
+    elif HAS_DRAFT_LOGITS:
+        d_lse = tl.load(rej_lse_ptr + bs + req)
+        if (d_lse > float("-inf")) & (d_lse < float("inf")):
             d_temp = tl.load(draft_temp_ptr + req).to(tl.float32)
             log_p = t - tl.load(rej_lse_ptr + req)
-            log_q = tl.load(
+            d = tl.load(
                 draft_logits_ptr + req * draft_stride_0 + r * draft_stride_1 + offs,
                 mask=offs < draft_vocab,
                 other=float("-inf"),
-            ).to(tl.float32) / d_temp - tl.load(rej_lse_ptr + bs + req)
+            ).to(tl.float32)
+            log_q = d / d_temp - d_lse
             # log max(p - q, 0) = log p + log1p(-q / p), -inf where q >= p.
             ratio = tl.exp(log_q - log_p)
             residual = tl.where(
                 ratio < 1.0, log_p + libdevice.log1p(-ratio), float("-inf")
             ).to(tl.float32)
         else:
-            # One-hot draft: the residual is p without the rejected token.
-            residual = tl.where(offs != rejected, t, float("-inf"))
+            residual = t
+    else:
+        rejected = tl.load(candidates_ptr + req * candidates_stride + r + 1)
+        # One-hot draft: the residual is p without the rejected token.
+        residual = tl.where(offs != rejected, t, float("-inf"))
     u = _murmur3_uniform32(seed, req, offs)
     noised = tl.where(mask, residual - tl.log(-_log1p_neg_stable(u)), float("-inf"))
     value, idx = tl.max(noised, axis=0, return_indices=True)
@@ -512,9 +519,12 @@ def blockwise_rejection_torch(
     if draft_logits is not None:
         d_temp = draft_temperatures.reshape(bs, 1, 1).float()
         d = draft_logits[:bs, :gamma].float() / d_temp
+        d_lse = torch.logsumexp(d, -1)
+        draft_invalid = torch.isnan(d).any(-1) | ~torch.isfinite(d_lse)
         log_q = torch.full((bs, gamma, vocab), float("-inf"), device=d.device)
         log_q[..., : d.shape[-1]] = torch.log_softmax(d, -1)[..., :vocab]
     else:
+        draft_invalid = torch.zeros((bs, gamma), dtype=torch.bool, device=log_p.device)
         log_q = torch.full((bs, gamma, vocab), float("-inf"), device=log_p.device)
         log_q.scatter_(-1, candidates[:, 1:].unsqueeze(-1), 0.0)
     coins = torch.rand((bs, gamma), generator=gen, device=candidates.device)
@@ -524,13 +534,20 @@ def blockwise_rejection_torch(
     tokens = candidates[:, 1:].long()
     lp = log_p[:, :gamma].gather(-1, tokens.unsqueeze(-1)).squeeze(-1)
     lq = log_q.gather(-1, tokens.unsqueeze(-1)).squeeze(-1)
-    ok = (lq > float("-inf")) & (lp > torch.log(coins.clamp_min(4.6566127342e-10)) + lq)
+    ok = (
+        ~draft_invalid
+        & (lq > float("-inf"))
+        & (lp > torch.log(coins.clamp_min(4.6566127342e-10)) + lq)
+    )
     raw = torch.cumprod(ok.int(), dim=-1).sum(-1).int()
     rows = torch.arange(bs, device=candidates.device)
     lp_rej = log_p[rows, raw.long()]
     lq_rej = torch.cat([log_q, log_q[:, :1]], 1)[rows, raw.long()]
+    rej_invalid = torch.nn.functional.pad(draft_invalid, (0, 1), value=False)[
+        rows, raw.long()
+    ]
     residual = torch.where(
-        raw.unsqueeze(-1) == gamma,
+        ((raw == gamma) | rej_invalid).unsqueeze(-1),
         lp_rej,
         torch.where(
             lq_rej < lp_rej,

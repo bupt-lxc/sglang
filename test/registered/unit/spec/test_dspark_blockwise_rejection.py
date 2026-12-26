@@ -97,6 +97,32 @@ def _blockwise_counts(
     return counts.view(stride, vocab)
 
 
+@pytest.mark.parametrize(
+    "device",
+    ["cpu", pytest.param("cuda", marks=needs_cuda)],
+)
+def test_nan_draft_falls_back_to_target(device):
+    """A NaN in a draft row rejects its proposal and draws the bonus from the target."""
+    bs, vocab = 3, 8193
+    target = torch.zeros(bs * 2, vocab, device=device)
+    target[:, 42] = 1e4
+    draft = torch.zeros(bs, 1, vocab, device=device)
+    draft[0, 0, 10] = torch.nan
+    draft[1, 0] = torch.nan
+    draft[2, 0, -1] = torch.nan
+    temps = torch.ones(bs, device=device)
+    correct_len, bonus, _ = bwr.BlockwiseRejection.execute(
+        candidates=torch.tensor([[0, 7], [0, 7], [0, 42]], device=device),
+        target_logits=target,
+        draft_logits=draft,
+        target_temperatures=temps,
+        draft_temperatures=temps,
+        noise=bwr.make_rejection_noise(0, device),
+    )
+    assert (correct_len == 0).all()
+    assert (bonus == 42).all()
+
+
 @needs_cuda
 @pytest.mark.parametrize(
     "t_temp,d_temp,one_hot,seed",

@@ -71,6 +71,50 @@ class TestShardedAcceptTargetOffset(CustomTestCase):
         )
         return accept_sampling_sharded(**{**args, **kw})
 
+    def test_nan_draft_falls_back_to_target(self):
+        """A NaN on any shard rejects the draft and draws the bonus from the target."""
+        bs, width = 3, 4100
+        target = torch.zeros(bs * 2, width * 2, device="cuda")
+        target[:, 42] = 1e4
+        drafts = [
+            torch.zeros(bs, 1, width, device="cuda"),
+            torch.zeros(bs, 1, width, device="cuda"),
+        ]
+        drafts[0][0, 0, 10] = torch.nan
+        drafts[0][1, 0] = torch.nan
+        drafts[1][1, 0] = torch.nan
+        drafts[1][2, 0, 4096:] = torch.nan
+        candidates = torch.tensor([[0, 7], [0, 7], [0, 42]], device="cuda")
+        temps = torch.ones(bs, device="cuda")
+        stats, partials = {}, {}
+
+        def run_rank(rank):
+            gathers = iter((stats, partials))
+
+            def gather(x):
+                shards = next(gathers)
+                shards[rank] = x
+                return torch.cat([shards[r] for r in sorted(shards)])
+
+            start = rank * width
+            return self._accept(
+                candidates=candidates,
+                target_logits=target[:, start : start + width].contiguous(),
+                draft_logits=drafts[rank],
+                temperatures=temps,
+                vocab_start=start,
+                width=width,
+                target_col_offset=0,
+                gather_stacked=gather,
+            )
+
+        # Prime both ranks' stats, then re-run rank 0 so both partials see world=2.
+        run_rank(0)
+        run_rank(1)
+        correct_len, bonus, _ = run_rank(0)
+        self.assertTrue((correct_len == 0).all())
+        self.assertTrue((bonus == 42).all())
+
     def test_default_reads_whole_vocab_at_vocab_start(self):
         with self.assertRaises(AssertionError):
             self._accept()

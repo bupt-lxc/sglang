@@ -189,6 +189,16 @@ def test_vocab_split_matches_classic_bitwise(slots, vocab, batch):
     draft[(kind == 2) | (kind == 3)] = target[(kind == 2) | (kind == 3), :-1]
     coins[(kind == 3) | (kind == 5)] = 1.0
     coins[kind == 4] = 0.0
+    lengths, output = _verify_split_and_classic(
+        target, draft, candidates, coins, final_coins
+    )
+    assert (lengths[kind == 4] == slots - 1).all()
+    assert (lengths[(kind == 3) | (kind == 5)] == 0).all()
+    assert (output[kind == 3, 0] == vocab - 1).all()
+
+
+def _verify_split_and_classic(target, draft, candidates, coins, final_coins):
+    batch, slots = candidates.shape
     indices = torch.arange(batch * slots, device=DEVICE).flip(0).view(batch, slots)
 
     def run(split):
@@ -222,9 +232,26 @@ def test_vocab_split_matches_classic_bitwise(slots, vocab, batch):
     ):
         assert torch.equal(a, b), f"{name} differs between the classic and split paths"
     predicts, _, lengths = split
-    assert (lengths[kind == 4] == slots - 1).all()
-    assert (lengths[(kind == 3) | (kind == 5)] == 0).all()
-    assert (predicts[indices[kind == 3, 0]] == vocab - 1).all()
+    return lengths, predicts[indices]
+
+
+def test_nan_draft_preserves_residual_mass():
+    """An invalid second draft must preserve the first prefix and its target bonus."""
+    target = torch.zeros(1, 3, 64, device=DEVICE)
+    target[0, 0, :2] = 0.5
+    target[0, 1:, 42] = 1.0
+    draft = torch.zeros_like(target[:, :2])
+    draft[0, 0, 0] = 1.0
+    draft[0, 1] = torch.nan
+    lengths, output = _verify_split_and_classic(
+        target,
+        draft,
+        torch.tensor([[0, 0, 7]], device=DEVICE),
+        torch.full((1, 3), 0.25, device=DEVICE),
+        torch.tensor([0.5], device=DEVICE),
+    )
+    assert lengths.item() == 1
+    assert output[0, :2].tolist() == [0, 42]
 
 
 def test_accepts_longer_prefix_after_rejection():

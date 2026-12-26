@@ -34,7 +34,8 @@ def _fold(m, s, x):
     """Fold block ``x`` into the running (max, sum of exp(v - max))."""
     new_m = tl.maximum(m, tl.max(x, 0))
     ref = tl.where(new_m == -float("inf"), 0.0, new_m)
-    return new_m, s * tl.exp(m - ref) + tl.sum(tl.exp(x - ref), 0)
+    new_s = s * tl.exp(m - ref) + tl.sum(tl.exp(x - ref), 0)
+    return tl.where(new_s != new_s, float("nan"), new_m), new_s
 
 
 @triton.jit
@@ -42,7 +43,8 @@ def _merge(m, s):
     """Merge the ranks' (max, sum-exp) pairs along axis 1."""
     big = tl.max(m, 1)
     ref = tl.where(big == -float("inf"), 0.0, big)
-    return big, tl.sum(s * tl.exp(m - ref[:, None]), 1)
+    total = tl.sum(s * tl.exp(m - ref[:, None]), 1)
+    return tl.where(total != total, float("nan"), big), total
 
 
 @triton.jit
@@ -185,17 +187,20 @@ def _accept_kernel(
     at = slot == accepted
     t_m, t_s = tl.sum(tl.where(at, t_m, 0.0), 0), tl.sum(tl.where(at, t_s, 0.0), 0)
     d_m, d_s = tl.sum(tl.where(at, d_m, 0.0), 0), tl.sum(tl.where(at, d_s, 0.0), 0)
-    residual = accepted < SLOTS - 1
+    # Fall back to target p when draft stats are NaN or all -inf.
+    use_residual = (accepted < SLOTS - 1) & (d_m == d_m) & (d_s > 0.0)
     j = part * BLOCK + tl.arange(0, BLOCK)
     valid = j < WIDTH
     inv_t = 1.0 / tl.maximum(tl.load(TEMP + b), 1e-5)
     t_row = _target_row(TARGET, b * SLOTS + accepted, TARGET_S, TARGET_OFF, T_ALIGN)
     t = tl.load(t_row + j, valid, -float("inf")).to(tl.float32)
-    d_row = DRAFT + (b * GAMMA + accepted).to(tl.int64) * PADDED
-    d = tl.load(d_row + j, valid & residual, -float("inf")).to(tl.float32)
     p = tl.exp(t * inv_t - t_m) / t_s
-    q = tl.exp(d * inv_t - d_m) / d_s
-    mass = tl.where(residual, tl.maximum(p - q, 0.0), p)
+    mass = p
+    if use_residual:
+        d_row = DRAFT + (b * GAMMA + accepted).to(tl.int64) * PADDED
+        d = tl.load(d_row + j, valid, -float("inf")).to(tl.float32)
+        q = tl.exp(d * inv_t - d_m) / d_s
+        mass = tl.maximum(p - q, 0.0)
     # Word k of a Philox call goes to token 4 * quad + k, keyed by global ids.
     quad = (part * BLOCK + START) // 4 + tl.arange(0, BLOCK // 4)
     w0, w1, w2, w3 = _philox(KEY, quad, b, _BONUS_STEP, OFFSET)

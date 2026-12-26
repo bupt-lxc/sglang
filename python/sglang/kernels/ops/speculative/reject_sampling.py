@@ -116,6 +116,9 @@ def speculative_sampling_classic_kernel(
                                 mask=mask,
                                 other=0.0,
                             )
+                            q_next = tl.where(
+                                (q_next >= 0.0) & (q_next <= 1.0), q_next, 0.0
+                            )
                             residual_mass += tl.sum(
                                 tl.maximum(prefix_prob * p_next - q_next, 0.0)
                             )
@@ -841,6 +844,7 @@ def _block_split_mass_kernel(
                 mask=mask,
                 other=0.0,
             )
+            q_next = tl.where((q_next >= 0.0) & (q_next <= 1.0), q_next, 0.0)
             tl.store(
                 Mass + (pid * (NUM_SLOTS - 2) + step - 1) * MASS_TILES + tile,
                 tl.sum(tl.maximum(prefix_prob * p_next - q_next, 0.0)),
