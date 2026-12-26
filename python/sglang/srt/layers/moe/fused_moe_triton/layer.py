@@ -445,6 +445,7 @@ class FusedMoE(torch.nn.Module):
     scheme = None
 
     _skip_aiter_moe_shuffle: bool = False
+    _w13_load_width: Optional[int] = None
 
     def __init__(
         self,
@@ -708,6 +709,16 @@ class FusedMoE(torch.nn.Module):
             ),
             with_bias=with_bias,
             moe_intermediate_size=intermediate_size,
+        )
+        # Snapshot load-time width before online loaders or post-load hooks repack w13_weight.
+        w13_weight = self._parameters.get("w13_weight")
+        self._w13_load_width = (
+            w13_weight.shape[1]
+            if w13_weight is not None
+            and not isinstance(w13_weight, UninitializedParameter)
+            and w13_weight.ndim == 3
+            and not getattr(w13_weight, "is_transposed", False)
+            else None
         )
         if self._has_host_backed_weights and set(self._host_backed_weights) != {
             "w13_weight",
@@ -974,6 +985,16 @@ class FusedMoE(torch.nn.Module):
         assert shard_id in {"w1", "w3", "w13"}
 
         if is_bias:
+            if (
+                isinstance(self, FusedMoE)
+                and self._w13_load_width is not None
+                and expert_data.shape[-1] != self._w13_load_width
+            ):
+                raise ValueError(
+                    "w13 bias width "
+                    f"{expert_data.shape[-1]} does not match w13 weight width "
+                    f"{self._w13_load_width}"
+                )
             # if this weight is a bias, the last dimension must be the sharded dimension
             shard_dim = -1
 

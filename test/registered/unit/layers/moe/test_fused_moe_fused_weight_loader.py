@@ -1,12 +1,13 @@
 """FusedMoE loads fused (all-experts) checkpoint tensors under expert parallelism."""
 
 import unittest
-from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
+from sglang.srt.layers.moe.fused_moe_triton import layer as fused_moe_layer
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-from sglang.srt.layers.quantization.fp8 import zero_pad_w13_bias
+from sglang.srt.layers.quantization import fp8
 from sglang.srt.models.inkling_common import dense_mlp
 from sglang.srt.runtime_context import SpawnRanks, publish, reset_context
 from sglang.srt.server_args import ServerArgs
@@ -93,25 +94,66 @@ class TestFusedMoeFusedWeightLoader(CustomTestCase):
         torch.testing.assert_close(module.w13_weight, w13, rtol=0, atol=0)
         torch.testing.assert_close(module.w2_weight, w2, rtol=0, atol=0)
 
-    def test_w13_bias_is_zero_padded_to_the_padded_weight_width(self):
-        """AITER pads the w13 rows; the bias must match, or the triton kernel reads
-        the next expert's bias for the padded rows."""
-        layer = SimpleNamespace(
-            w13_weight=torch.zeros(2, 8, 4),
-            w13_weight_bias=torch.nn.Parameter(torch.ones(2, 6), requires_grad=False),
-        )
-        zero_pad_w13_bias(layer)
-        bias = layer.w13_weight_bias
-        self.assertEqual(tuple(bias.shape), (2, 8))
-        self.assertIsInstance(bias, torch.nn.Parameter)
-        self.assertTrue(bool((bias[:, :6] == 1).all()))
-        self.assertTrue(bool((bias[:, 6:] == 0).all()))
+    def test_tp2_padded_fp8_fused_bias_loader_matches_checkpoint_shards(self):
+        """Padded FP8 w13 biases match w13_weight's width and load exact TP shards."""
+        checkpoint_bias = _distinct((2, 640), torch.float32) + 1.0
+        with (
+            patch.object(fp8, "_use_aiter", True),
+            patch.object(fused_moe_layer, "_use_aiter", True),
+        ):
+            for tp_rank in range(2):
+                with self.subTest(tp_rank=tp_rank):
+                    publish(
+                        ServerArgs(
+                            model_path="dummy",
+                            device="cpu",
+                            tp_size=2,
+                            ep_size=1,
+                            moe_runner_backend="triton",
+                        ),
+                        role="test",
+                        ranks=SpawnRanks(world_rank=tp_rank),
+                    )
+                    module = FusedMoE(
+                        num_experts=2,
+                        hidden_size=16,
+                        intermediate_size=320,
+                        layer_id=0,
+                        top_k=1,
+                        quant_config=fp8.Fp8Config(is_checkpoint_fp8_serialized=False),
+                        use_weight_loader_fused=True,
+                        with_bias=True,
+                    )
+                    bias = module.w13_weight_bias
+                    self.assertEqual(bias.shape, module.w13_weight.shape[:2])
+                    self.assertEqual(bias.shape[1], 512)
 
-    def test_unpadded_w13_bias_is_left_alone(self):
-        bias = torch.nn.Parameter(torch.ones(2, 8), requires_grad=False)
-        layer = SimpleNamespace(w13_weight=torch.zeros(2, 8, 4), w13_weight_bias=bias)
-        zero_pad_w13_bias(layer)
-        self.assertIs(layer.w13_weight_bias, bias)
+                    module.weight_loader_fused(
+                        bias, checkpoint_bias, "w13_weight_bias", "w13"
+                    )
+
+                    expected = torch.zeros_like(bias)
+                    if tp_rank == 0:
+                        expected.copy_(checkpoint_bias[:, :512])
+                    else:
+                        expected[:, :128].copy_(checkpoint_bias[:, 512:])
+                    torch.testing.assert_close(bias, expected, rtol=0, atol=0)
+
+    def test_w13_bias_width_mismatch_fails_fast(self):
+        """The fused loader rejects a w13 bias whose width differs from w13_weight."""
+        module = self._build(0)
+        w13_width = module.w13_weight.shape[1]
+        bad_width = w13_width - 1
+        bad_bias = torch.nn.Parameter(
+            torch.zeros(_EXPERTS // 2, bad_width), requires_grad=False
+        )
+        with self.assertRaisesRegex(ValueError, f"{bad_width}.*{w13_width}"):
+            module.weight_loader_fused(
+                bad_bias,
+                torch.zeros(_EXPERTS, bad_width),
+                "w13_weight_bias",
+                "w13",
+            )
 
 
 if __name__ == "__main__":

@@ -1932,19 +1932,6 @@ def _rocm_deterministic_fp8_moe_on_triton() -> bool:
 _rocm_triton_expert_layout = False
 
 
-def zero_pad_w13_bias(layer: Module) -> None:
-    # AITER pads the w13 rows but the bias keeps the checkpoint width; the triton kernel
-    # loads the bias unmasked, so padded rows would read the next expert's bias.
-    bias = getattr(layer, "w13_weight_bias", None)
-    padded_width = layer.w13_weight.shape[1]
-    if bias is None or bias.shape[1] >= padded_width:
-        return
-    layer.w13_weight_bias = torch.nn.Parameter(
-        F.pad(bias.data, (0, padded_width - bias.shape[1])),
-        requires_grad=False,
-    )
-
-
 def _block_fp8_experts_on_triton(
     *, block_quant: bool, is_fp4_expert: bool, use_mxfp8: bool
 ) -> bool:
@@ -2262,11 +2249,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         # BIAS (optional, e.g. GPT-OSS)
         if with_bias:
             w13_weight_bias = torch.nn.Parameter(
-                torch.empty(
-                    num_experts,
-                    w13_num_shards * intermediate_size_per_partition,
-                    dtype=torch.float32,
-                ),
+                torch.zeros(num_experts, w13_weight.shape[1], dtype=torch.float32),
                 requires_grad=False,
             )
             layer.register_parameter("w13_weight_bias", w13_weight_bias)
@@ -3857,7 +3840,6 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             layer.w2_weight_scale1[expert_id] *= layer.w2_weight_scale[expert_id]
 
     def process_weights_hip_scale_padding(self, layer: Module):
-        zero_pad_w13_bias(layer)
         padding_size = get_moe_padding_size(_use_aiter)
         # Only aiter-shuffle when the MoE runner is aiter: on gfx1250 fp8 MoE runs on the triton
         # runner, which reads un-shuffled weights and (with aiter enabled) expects no padding.
