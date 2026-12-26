@@ -41,6 +41,35 @@ _is_xpu = is_xpu()
 _is_cpu = is_cpu()
 _use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
 
+
+def _torch_per_tensor_quant_fp8(
+    input: torch.Tensor,
+    output_q: torch.Tensor,
+    output_s: torch.Tensor,
+    is_static: bool = False,
+) -> None:
+    if not is_static:
+        scale = input.abs().amax().float().clamp(min=1e-12) / fp8_max
+        output_s.copy_(scale.reshape_as(output_s))
+    else:
+        scale = output_s.float()
+    # Keep scale 1-D so FP16 input promotes to FP32 instead of demoting a 0-D scalar.
+    quantized = (input / scale.reshape(1)).clamp(fp8_min, fp8_max).to(fp8_dtype)
+    output_q[: input.shape[0]].copy_(quantized)
+
+
+def _torch_per_token_quant_fp8(
+    input: torch.Tensor,
+    output_q: torch.Tensor,
+    output_s: torch.Tensor,
+) -> None:
+    num_tokens = input.shape[0]
+    scale = input.abs().amax(dim=1, keepdim=True).float().clamp(min=1e-12) / fp8_max
+    output_s[:num_tokens].view(num_tokens, 1).copy_(scale)
+    quantized = (input / scale).clamp(fp8_min, fp8_max).to(fp8_dtype)
+    output_q[:num_tokens].copy_(quantized)
+
+
 if _is_cuda:
     from sglang.kernels.ops.quantization import sgl_per_token_quant_fp8
     from sglang.kernels.ops.quantization.per_tensor_quant_fp8 import (
@@ -58,33 +87,8 @@ elif _is_musa:
         per_tensor_quant_fp8 as sgl_per_tensor_quant_fp8,
     )
 else:
-    # define default functions
-    def sgl_per_tensor_quant_fp8(
-        input: torch.Tensor,
-        output_q: torch.Tensor,
-        output_s: torch.Tensor,
-        is_static: bool = False,
-    ) -> None:
-        """Per-tensor FP8 quantization using native PyTorch operations."""
-        x = input.float()
-        if not is_static:
-            scale = x.abs().amax().clamp(min=1e-12) / fp8_max
-            output_s.copy_(scale.reshape_as(output_s))
-        quantized = (x / output_s.reshape(())).clamp(fp8_min, fp8_max).to(fp8_dtype)
-        output_q[: input.shape[0]].copy_(quantized)
-
-    def sgl_per_token_quant_fp8(
-        input: torch.Tensor,
-        output_q: torch.Tensor,
-        output_s: torch.Tensor,
-    ) -> None:
-        """Per-token FP8 quantization using native PyTorch operations."""
-        x = input.float()
-        num_tokens = input.shape[0]
-        scale = x.abs().amax(dim=1, keepdim=True).clamp(min=1e-12) / fp8_max
-        output_s[:num_tokens].view(num_tokens, 1).copy_(scale)
-        quantized = (x / scale).clamp(fp8_min, fp8_max).to(fp8_dtype)
-        output_q[:num_tokens].copy_(quantized)
+    sgl_per_tensor_quant_fp8 = _torch_per_tensor_quant_fp8
+    sgl_per_token_quant_fp8 = _torch_per_token_quant_fp8
 
 
 if _is_musa:
@@ -1208,35 +1212,13 @@ Raises:
 if _is_hip:
 
     def _native_dynamic_per_token_quant_fp8(output, input, scale):
-        """Native PyTorch fallback for dynamic per-token FP8 quantization when AITER is disabled."""
-        M, N = input.shape
-        eps = 1e-12
-        # Compute per-token scale
-        absmax = input.abs().amax(dim=1, keepdim=True)
-        absmax = torch.clamp(absmax, min=eps)
-        scale_val = absmax / fp8_max
-        scale.copy_(scale_val)
-        # Quantize
-        output_data = torch.clamp(input / scale_val, fp8_min, fp8_max).to(fp8_dtype)
-        output.copy_(output_data)
+        _torch_per_token_quant_fp8(input, output, scale)
 
     def _native_dynamic_per_tensor_quant_fp8(output, input, scale):
-        """Native PyTorch fallback for dynamic per-tensor FP8 quantization when AITER is disabled."""
-        eps = 1e-12
-        absmax = input.abs().max()
-        absmax = torch.clamp(absmax, min=eps)
-        scale_val = absmax / fp8_max
-        # Use copy_ instead of fill_ with .item() to avoid CPU-GPU sync
-        scale.view(-1).copy_(scale_val.view(-1))
-        # Quantize
-        output_data = torch.clamp(input / scale_val, fp8_min, fp8_max).to(fp8_dtype)
-        output.copy_(output_data)
+        _torch_per_tensor_quant_fp8(input, output, scale, is_static=False)
 
     def _native_static_quant_fp8(output, input, scale):
-        """Native PyTorch fallback for static FP8 quantization when AITER is disabled."""
-        # Use tensor directly instead of .item() to avoid CPU-GPU sync
-        output_data = torch.clamp(input / scale, fp8_min, fp8_max).to(fp8_dtype)
-        output.copy_(output_data)
+        _torch_per_tensor_quant_fp8(input, output, scale, is_static=True)
 
     def scaled_fp8_quant(
         input: torch.Tensor,
