@@ -48,8 +48,10 @@ def _torch_per_tensor_quant_fp8(
     output_s: torch.Tensor,
     is_static: bool = False,
 ) -> None:
+    """Per-tensor FP8 quantization using native PyTorch operations."""
     if not is_static:
         scale = input.abs().amax().float().clamp(min=1e-12) / fp8_max
+        # Use copy_ instead of fill_ with .item() to avoid CPU-GPU sync.
         output_s.copy_(scale.reshape_as(output_s))
     else:
         scale = output_s.float()
@@ -63,6 +65,7 @@ def _torch_per_token_quant_fp8(
     output_q: torch.Tensor,
     output_s: torch.Tensor,
 ) -> None:
+    """Per-token FP8 quantization using native PyTorch operations."""
     num_tokens = input.shape[0]
     scale = input.abs().amax(dim=1, keepdim=True).float().clamp(min=1e-12) / fp8_max
     output_s[:num_tokens].view(num_tokens, 1).copy_(scale)
@@ -1212,12 +1215,15 @@ Raises:
 if _is_hip:
 
     def _native_dynamic_per_token_quant_fp8(output, input, scale):
+        """Native PyTorch fallback for dynamic per-token FP8 quantization when AITER is disabled."""
         _torch_per_token_quant_fp8(input, output, scale)
 
     def _native_dynamic_per_tensor_quant_fp8(output, input, scale):
+        """Native PyTorch fallback for dynamic per-tensor FP8 quantization when AITER is disabled."""
         _torch_per_tensor_quant_fp8(input, output, scale, is_static=False)
 
     def _native_static_quant_fp8(output, input, scale):
+        """Native PyTorch fallback for static FP8 quantization when AITER is disabled."""
         _torch_per_tensor_quant_fp8(input, output, scale, is_static=True)
 
     def scaled_fp8_quant(
