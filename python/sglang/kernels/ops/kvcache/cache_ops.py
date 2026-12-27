@@ -57,6 +57,47 @@ def reshape_and_cache_flash(
     Target cache layout:
         cache: [num_blocks, block_size, num_heads, head_size]
         Token and head strides may describe a view of physical HND storage.
+
+    Each Triton program instance handles:
+        - one token (program_id(0))
+        - one block of heads (program_id(1))
+
+    Features:
+        - optional SWA slot remapping
+        - optional independent per-tensor K/V scaling and FP8 E4M3 saturation
+
+    Args:
+        key_ptr: Pointer to source key tensor.
+        value_ptr: Pointer to source value tensor.
+        key_cache_ptr: Pointer to destination key cache tensor.
+        value_cache_ptr: Pointer to destination value cache tensor.
+        slot_mapping_ptr: Maps token -> cache slot.
+        swa_slot_mapping_ptr: Optional second-stage slot remap for SWA mode.
+        k_scale_ptr: Optional device key scale pointer or precomputed host inverse scale.
+        v_scale_ptr: Optional device value scale pointer or precomputed host inverse scale.
+        block_stride: Stride between key cache blocks.
+        value_block_stride: Stride between value cache blocks.
+        cache_token_stride: Stride between key cache tokens.
+        cache_head_stride: Stride between key cache heads.
+        value_cache_token_stride: Stride between value cache tokens.
+        value_cache_head_stride: Stride between value cache heads.
+        key_stride: Stride between source key tokens.
+        value_stride: Stride between source value tokens.
+        key_head_stride: Stride between source key heads.
+        value_head_stride: Stride between source value heads.
+        num_heads: Number of attention heads.
+        head_size: Hidden dimension per head.
+        BLOCK_SIZE: Number of slots per cache block.
+        HEAD_BLOCK: Number of heads processed per program.
+        BLOCK_D: Vectorized dimension size (power-of-2 padded).
+        HAS_SWA: Enable SWA remapping.
+        USE_K_SCALE: Enable key scale division before storing.
+        USE_V_SCALE: Enable value scale division before storing.
+        K_SCALE_IS_TENSOR: Load key scale from device pointer instead of host scalar.
+        V_SCALE_IS_TENSOR: Load value scale from device pointer instead of host scalar.
+        CLAMP_K_FP8: Saturate keys to the FP8 E4M3 finite range before casting.
+        CLAMP_V_FP8: Saturate values to the FP8 E4M3 finite range before casting.
+        IS_FNUZ: Use the float8_e4m3fnuz finite bound (240.0) instead of 448.0.
     """
 
     token_idx = tl.program_id(0).to(tl.int64)
@@ -140,12 +181,23 @@ def launch_reshape_and_cache_flash(
     k_scale=None,
     v_scale=None,
 ):
-    """Launch reshape_and_cache_flash for token-major K/V into paged KV cache.
+    """
+    Launch wrapper for reshape_and_cache_flash Triton kernel.
 
-    Coverage: [num_tokens, num_heads, head_size] contiguous in the last dim,
-    written into [num_blocks, block_size, num_heads, head_size] (including HND
-    permuted views). Slots < 0 are skipped; slot 0 is a valid write target.
+    This wrapper prepares launch configuration and dispatches the Triton kernel
+    that writes token-major K/V tensors into paged KV cache layout (including
+    HND permuted views). Slots < 0 are skipped; slot 0 is a valid write target.
     Supports optional SWA remapping, per-tensor K/V scales, and FP8 E4M3 saturation.
+
+    Args:
+        key: Source key tensor [num_tokens, num_heads, head_size], contiguous in the last dim.
+        value: Source value tensor [num_tokens, num_heads, head_size], contiguous in the last dim.
+        key_cache: Destination key cache [num_blocks, block_size, num_heads, head_size].
+        value_cache: Destination value cache [num_blocks, block_size, num_heads, head_size].
+        slot_mapping: Token-to-cache slot mapping.
+        swa_slot_mapping: Optional SWA remapping table.
+        k_scale: Optional key scaling factor (scalar or 0-dim/1-elem tensor).
+        v_scale: Optional value scaling factor (scalar or 0-dim/1-elem tensor).
     """
 
     num_tokens, num_heads, head_size = key.shape
