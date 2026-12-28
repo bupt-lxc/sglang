@@ -60,7 +60,7 @@ def _kda_qkv_pack(
 
 def supports_kda_qkv_pack(q, k, v):
     return (
-        torch.version.cuda is not None
+        (torch.version.cuda is not None or torch.version.hip is not None)
         and q.is_cuda
         and q.dtype == torch.bfloat16
         and q.ndim == 4

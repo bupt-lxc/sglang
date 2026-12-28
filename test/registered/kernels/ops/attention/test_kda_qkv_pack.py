@@ -12,12 +12,15 @@ from sglang.kernels.ops.attention.fla.kda_qkv_pack import (
     supports_kda_qkv_pack,
 )
 from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=180, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_amd_ci(est_time=180, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 pytestmark = pytest.mark.skipif(
-    torch.version.cuda is None or not torch.cuda.is_available(), reason="CUDA required"
+    (torch.version.cuda is None and torch.version.hip is None)
+    or not torch.cuda.is_available(),
+    reason="CUDA or ROCm required",
 )
 
 
