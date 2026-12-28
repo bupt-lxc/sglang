@@ -61,7 +61,10 @@ from sglang.srt.model_executor.cuda_graph_config import (
     Phase,
     check_cuda_graph_backend,
 )
-from sglang.srt.model_executor.forward_batch_info import DSV4OutCacheLoc
+from sglang.srt.model_executor.forward_batch_info import (
+    DSV4OutCacheLoc,
+    compute_local_num_token_non_padded,
+)
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_exec, get_parallel
@@ -5315,7 +5318,11 @@ class DeepseekV4AscendAttnBackend(
                 fb.global_num_token_non_padded = (
                     fb.global_num_token_non_padded.clamp_max(n)
                 )
-                fb.num_token_non_padded = fb.global_num_token_non_padded
+                fb.num_token_non_padded = compute_local_num_token_non_padded(
+                    global_num_token_non_padded=fb.global_num_token_non_padded,
+                    num_tokens_per_dp=n + tail.pad_rows,
+                    sharded=fb.attn_tp_sequence_sharded,
+                )
             fb.dp_real_rows_gpu = None
         forward_batch.positions = tail.positions
         forward_batch.out_cache_loc = tail_metadata.full_out_cache_loc
