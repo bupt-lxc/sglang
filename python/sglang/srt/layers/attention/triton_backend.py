@@ -359,6 +359,8 @@ class TritonAttnBackend(AttentionBackend):
             is_hip=_is_hip,
         )
         self.dcp_rank = get_parallel().attn_dcp_rank if self.dcp_size > 1 else 0
+        if _is_hip and model_runner.is_draft_worker:
+            self.runs_decode = not model_runner.spec_algorithm.is_dflash_family()
         if is_gfx95_supported() and model_runner.is_draft_worker:
             from sglang.srt.layers.attention.triton_draft_hip import init_draft_backend
 
@@ -1497,9 +1499,14 @@ class TritonAttnBackend(AttentionBackend):
         )
 
         if kv_indices_buf is None:
-            # The DCP window verify packs no rail (2.25 GiB a rank for K3.1's draft).
+            # Window-only verify paths (DCP MLA or non-decoding drafts) pack no full rail.
             rail_tokens = (
-                0 if self.mla_dcp_window_verify is not None else max_num_tokens
+                0
+                if (
+                    self.mla_dcp_window_verify is not None
+                    or (self.verify_reads_window_kv_only and not self.runs_decode)
+                )
+                else max_num_tokens
             )
             self.cuda_graph_kv_indices = torch.zeros(
                 (rail_tokens * self.max_kv_len),
