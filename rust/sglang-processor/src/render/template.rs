@@ -83,6 +83,8 @@ impl ChatFormatter {
         let jinja = matches!(
             self,
             ChatFormatter::HuggingFace { .. }
+                | ChatFormatter::KimiK25 { .. }
+                | ChatFormatter::Beam { .. }
                 | ChatFormatter::Glm53 { .. }
                 | ChatFormatter::MiniMaxM3 { .. }
                 | ChatFormatter::Qwen38 { .. }
@@ -446,6 +448,66 @@ mod tests {
             Err(TemplateError::Renderer { ref message })
                 if message.contains("invalid tool definition") => {}
             other => panic!("expected invalid tool definition error, got {other:?}"),
+        }
+    }
+
+    /// KimiK25 and Beam prepare Jinja tools in `render_template`, suppressing tools
+    /// under `tool_choice="none"`, filtering named choices, and applying `Tool.model_dump()`.
+    #[test]
+    fn kimi_k25_and_beam_render_template_prepare_jinja_tools() {
+        let tpl = "{{ tools | tojson }}|{{ tools_ts_str | default('') }}";
+        let ChatFormatter::HuggingFace {
+            formatter,
+            thinking,
+            ..
+        } = jinja(tpl)
+        else {
+            panic!("expected HuggingFace formatter");
+        };
+        let kimi = ChatFormatter::KimiK25 {
+            formatter,
+            thinking,
+        };
+        let beam = jinja(&format!("{{#- <|channel|><rfl:parameter -#}}{tpl}"));
+        assert!(matches!(beam, ChatFormatter::Beam { .. }));
+
+        let none = HashMap::new();
+        let messages = json!([{"role": "user", "content": "Hi"}]);
+        let tools = json!([
+            {"type": "function", "defer_loading": true, "function": {"name": "a"}},
+            {"type": "function", "function": {"name": "b", "parameters": {}}}
+        ]);
+        let expected_a = json!([{
+            "type": "function",
+            "defer_loading": true,
+            "function": {
+                "name": "a",
+                "description": null,
+                "parameters": null,
+                "defer_loading": true
+            }
+        }]);
+        for (formatter, has_ts) in [(&kimi, true), (&beam, false)] {
+            let suppressed = json!({
+                "messages": &messages,
+                "tools": &tools,
+                "tool_choice": "none"
+            });
+            assert_eq!(render(formatter, suppressed, &none).0, "null|");
+
+            let named = json!({
+                "messages": &messages,
+                "tools": &tools,
+                "tool_choice": {"type": "function", "function": {"name": "a"}}
+            });
+            let rendered = render(formatter, named, &none).0;
+            let (rendered_tools, ts) = rendered.split_once('|').unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(rendered_tools).unwrap(),
+                expected_a
+            );
+            assert_eq!(ts.contains("type a ="), has_ts);
+            assert!(!ts.contains("type b ="));
         }
     }
 }
