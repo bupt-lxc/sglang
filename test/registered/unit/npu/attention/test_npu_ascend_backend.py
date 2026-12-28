@@ -36,7 +36,7 @@ from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
 from sglang.srt.layers.cp import base as cp_base
 from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
 from sglang.srt.layers.cp.padding import pad_logical_token_to_physical
-from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.model_executor import forward_context as fc
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
@@ -52,7 +52,16 @@ with (
 
 
 def _make_flash_attn_backend(
-    model=None, *, cp_size=1, page_size=128, quant=False, kernel_output=None
+    model=None,
+    *,
+    cp_size=1,
+    page_size=128,
+    quant=False,
+    kernel_output=None,
+    use_alibi=False,
+    dllm_config=None,
+    architectures=None,
+    prefill_aware_swa=False,
 ):
     flash_attn = MagicMock(side_effect=kernel_output)
     quant_flash_attn = MagicMock(side_effect=kernel_output)
@@ -67,21 +76,30 @@ def _make_flash_attn_backend(
         device="cpu",
         is_draft_worker=False,
         is_hybrid_swa=False,
+        prefill_aware_swa=prefill_aware_swa,
+        sliding_window_size=128,
         use_mla_backend=False,
         page_size=page_size,
         model=torch.nn.Module() if model is None else model,
         model_config=SimpleNamespace(
             attention_arch=ascend_backend.AttentionArch.MHA,
             dtype=torch.bfloat16,
-            hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"]),
+            hf_config=SimpleNamespace(
+                architectures=(
+                    ["LlamaForCausalLM"]
+                    if architectures is None
+                    else list(architectures)
+                )
+            ),
             has_attention_sinks=False,
+            use_alibi=use_alibi,
             get_num_attention_heads=lambda tp_size: 4,
             get_num_kv_heads=lambda tp_size: 2,
             head_dim=128,
         ),
         kv_cache_dtype=torch.bfloat16,
         modelslim_cache_layout=cache_layout,
-        req_to_token_pool=SimpleNamespace(req_to_token=None, row_width=128),
+        req_to_token_pool=SimpleNamespace(req_to_token=None, row_width=128, size=4),
         token_to_kv_pool=SimpleNamespace(_mxfp8_scales_initialized=True),
         server_args=None,
         spec_algorithm=SpeculativeAlgorithm.NONE,
@@ -92,13 +110,18 @@ def _make_flash_attn_backend(
     offset = torch.tensor(1)
     with (
         envs.SGLANG_NPU_USE_CANN_FLASH_ATTN.override(True),
+        envs.SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS.override(True),
         patch.object(ascend_backend.torch, "tensor", return_value=offset),
         patch.object(ascend_backend, "AscendAttnMaskBuilder"),
         patch.object(ascend_backend, "get_parallel", return_value=parallel),
         patch.object(ascend_backend, "get_flags") as flags,
         patch.object(ascend_backend, "get_spec") as spec,
         patch.object(ascend_backend, "get_sparse_kv_offload_mode", return_value=None),
-        patch.object(ascend_backend.DllmConfig, "from_server_args", return_value=None),
+        patch.object(
+            ascend_backend.DllmConfig,
+            "from_server_args",
+            return_value=dllm_config,
+        ),
         patch.multiple(
             "sgl_kernel_npu.operators.attention",
             flash_attn=flash_attn,
@@ -115,6 +138,36 @@ def _make_flash_attn_backend(
 
 
 class TestCannFlashAttnInitialization(CustomTestCase):
+    def test_incompatible_features_disable_cann_flash_attn(self):
+        """Disable CANN flash_attn and keep CPU seq_lens for unsupported features."""
+        cases = (
+            ("dllm", None, {"dllm_config": SimpleNamespace(block_size=4)}),
+            ("alibi", None, {"use_alibi": True}),
+            (
+                "native_sdpa",
+                None,
+                {"architectures": ["Gemma2ForSequenceClassification"]},
+            ),
+            ("prefill_aware_swa", None, {"prefill_aware_swa": True}),
+            ("encoder_only", {"attn_type": AttentionType.ENCODER_ONLY}, {}),
+            ("cross_attention", {"is_cross_attention": True}, {}),
+            ("logit_cap", {"logit_cap": 50.0}, {}),
+            ("asymmetric_head_dim", {"v_head_dim": 64}, {}),
+        )
+        for name, layer_kwargs, backend_kwargs in cases:
+            with self.subTest(feature=name):
+                model = (
+                    None
+                    if layer_kwargs is None
+                    else torch.nn.ModuleList(
+                        [RadixAttention(4, 128, 128**-0.5, 2, 0, **layer_kwargs)]
+                    )
+                )
+                backend, *_ = _make_flash_attn_backend(model, **backend_kwargs)
+                self.assertFalse(backend.use_flash_attn)
+                self.assertFalse(hasattr(backend, "flash_attn"))
+                self.assertTrue(backend.needs_cpu_seq_lens)
+
     def test_sliding_window_and_context_parallelism_keep_fia(self):
         full = RadixAttention(4, 128, 128**-0.5, 2, 0)
         sliding = RadixAttention(4, 128, 128**-0.5, 2, 1, sliding_window_size=127)
