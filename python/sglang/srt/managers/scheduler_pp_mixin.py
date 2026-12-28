@@ -930,7 +930,6 @@ class SchedulerPPMixin:
                         rmbs,
                         next_first_rank_mb_id,
                         consensus_retract_rids,
-                        retract_rids,
                     )
                 )
 
@@ -939,13 +938,12 @@ class SchedulerPPMixin:
                         pmbs,
                         next_first_rank_mb_id,
                         consensus_prealloc_rids,
-                        prealloc_rids,
                     )
                 )
 
                 send_release_work, release_rids = (
                     self._pp_pd_send_consensus_release_ids(
-                        tmbs, next_first_rank_mb_id, release_rids, transferred_rids
+                        tmbs, next_first_rank_mb_id, release_rids
                     )
                 )
 
@@ -1289,12 +1287,11 @@ class SchedulerPPMixin:
         bmbs: List[List[str]],
         next_first_rank_mb_id: int,
         consensus_bootstrapped_rids: List[str],
-        bootstrapped_rids: List[str],
     ):
         send_consensus_bootstrapped_work = []
         if self.pp_group.is_last_rank:
             if bmbs[next_first_rank_mb_id] is not None:
-                consensus_bootstrapped_rids = bootstrapped_rids
+                consensus_bootstrapped_rids = bmbs[next_first_rank_mb_id]
                 send_consensus_bootstrapped_work = self._pp_send_pyobj_to_next_stage(
                     consensus_bootstrapped_rids, async_send=True
                 )
@@ -1310,12 +1307,11 @@ class SchedulerPPMixin:
         tmbs: List[List[str]],
         next_first_rank_mb_id: int,
         release_rids: List[str],
-        transferred_rids: List[str],
     ):
         send_release_work = []
         if self.pp_group.is_last_rank:
             if tmbs[next_first_rank_mb_id] is not None:
-                release_rids = transferred_rids
+                release_rids = tmbs[next_first_rank_mb_id]
                 send_release_work = self._pp_send_pyobj_to_next_stage(
                     release_rids, async_send=True
                 )

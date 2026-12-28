@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.common.conn import KVTransferError
 from sglang.srt.disaggregation.decode import DecodeTransferQueue
+from sglang.srt.managers import scheduler_pp_mixin
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -212,6 +213,109 @@ class TestHostStagedLandedCount(_PopTransferredCase):
         )
         self.assertEqual(queue.num_host_staged_landed, 0)
         self.assertEqual(list(queue.queue.items()), [pending])
+
+
+class _PPDecodeLastStage(SchedulerPPMixin):
+    def __init__(self):
+        self.pp_group = SimpleNamespace(is_first_rank=False, is_last_rank=True)
+        self.device = "cpu"
+        self.spec_algorithm = SimpleNamespace(is_none=lambda: True)
+        self._pp_stage_capacity_initialized = True
+        self.invariant_checker = SimpleNamespace(run=lambda *args: None)
+        self.waiting_queue = []
+        self.disagg_decode_prealloc_queue = SimpleNamespace(queue=[])
+        self.disagg_decode_transfer_queue = SimpleNamespace(queue=[])
+        self.on_idle = lambda: None
+        self.steps = 0
+        self.sent = []
+        self.shutdown_finished = False
+
+    def increment_scheduler_iterations(self):
+        self.steps += 1
+        if self.steps > 6:
+            raise AssertionError("PP decode shutdown did not converge")
+
+    def _pp_ingest_requests(self):
+        return []
+
+    def _pp_may_launch(self):
+        if self.steps <= 2:
+            return True
+        self.gracefully_exit = True
+        return False
+
+    def _pp_pd_get_retract_ids(self, mb_id):
+        return [f"retract-{mb_id}"]
+
+    def _pp_pd_get_prealloc_ids(self):
+        return [[f"prealloc-{self.steps - 1}"], []]
+
+    def _pp_pd_get_decode_transferred_ids(self):
+        return {f"transfer-{self.steps - 1}": False}
+
+    def get_next_disagg_decode_batch_to_run(self, running_batch):
+        return SimpleNamespace(running_batch=running_batch, batch_to_run=None)
+
+    def _flush_staging_scatters(self):
+        pass
+
+    def _pp_commit_send_output_work_and_preprocess_output_tensors(
+        self, next_first_rank_mb_id, next_mb_id
+    ):
+        return None, None, None
+
+    def _pp_commit_proxy_send_work(self):
+        pass
+
+    def _pp_send_pyobj_to_next_stage(self, data, async_send=False, tag=0):
+        self.sent.append((self.steps, data))
+        return []
+
+    def _pp_recv_pyobj_from_prev_stage(self, tag=0):
+        return ["relayed"]
+
+    def process_retract_queue(self, retract_rids):
+        return retract_rids
+
+    def process_prealloc_queue(self, prealloc_rids):
+        return prealloc_rids
+
+    def process_decode_transfer_queue(self, release_rids):
+        return release_rids
+
+    def _pp_finish_shutdown(self):
+        self.shutdown_finished = True
+
+
+class TestPPDecodeTransferOutcomePipelined(CustomTestCase):
+    def test_async_depth_consensus_uses_the_matching_microbatch_slot(self):
+        """With pp_async_batch_depth > 0, the last PP stage sends consensus IDs
+        from next_first_rank_mb_id rather than the current iteration, including
+        during shutdown drain when may_launch is False."""
+        stage = _PPDecodeLastStage()
+        parallel = SimpleNamespace(pp_size=2, pp_async_batch_depth=1)
+        disagg = SimpleNamespace(
+            disaggregation_mode="decode",
+            disaggregation_decode_enable_offload_kvcache=False,
+        )
+        with (
+            patch.object(scheduler_pp_mixin, "get_parallel", lambda: parallel),
+            patch.object(scheduler_pp_mixin, "get_disagg", lambda: disagg),
+        ):
+            stage.event_loop_pp_disagg_decode()
+
+        self.assertEqual(
+            stage.sent,
+            [
+                (2, ["retract-0"]),
+                (2, [["prealloc-0"], []]),
+                (2, {"transfer-0": False}),
+                (3, ["retract-1"]),
+                (3, [["prealloc-1"], []]),
+                (3, {"transfer-1": False}),
+            ],
+        )
+        self.assertTrue(stage.shutdown_finished)
 
 
 if __name__ == "__main__":
