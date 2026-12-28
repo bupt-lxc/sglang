@@ -235,10 +235,9 @@ class TestSWAWindowUnderBigramKey(SWAWindowUnderBigramKeyFixtures, CustomTestCas
 
 class TestEagleSwaRetainWindowsOnly(CustomTestCase):
     def test_eagle_retained_windows_consume_up_to_actual_protected_len(self):
-        """On a bigram (EAGLE) tree, an interior insert at ``position`` lands
-        one key short and page-aligns below ``position``; consuming covers up
-        to the reached ``cache_protected_len`` keeps adopted tree pages bound
-        and frees only the unadopted tail."""
+        """On a bigram (EAGLE) tree, interior resume points insert the full
+        page-aligned prefix up to ``position`` with an intact sliding window
+        and leave zero retained-window or accounting leaks."""
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
         from sglang.srt.mem_cache.kv.decl import (
@@ -252,6 +251,10 @@ class TestEagleSwaRetainWindowsOnly(CustomTestCase):
         from sglang.test.unified_allocator_fixtures import setup_allocator_context
 
         prompt = list(range(100, 172))
+        fork_keys = tuple(
+            (pos, RadixKey(array("q", prompt[: pos + 1] + [9999]), is_bigram=True))
+            for pos in (32, 64)
+        )
         dense = MHAGeometry(
             head_num=2, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
         )
@@ -261,9 +264,15 @@ class TestEagleSwaRetainWindowsOnly(CustomTestCase):
             windows=(WindowLayers(layer_ids=(1,), geometry=dense, window=16),),
         )
         for backend in ("python", "rust"):
-            for concurrent_publisher in (False, True):
+            for concurrent_publisher, unpublished_tree_points in (
+                (False, False),
+                (True, False),
+                (False, True),
+            ):
                 with self.subTest(
-                    backend=backend, concurrent_publisher=concurrent_publisher
+                    backend=backend,
+                    concurrent_publisher=concurrent_publisher,
+                    unpublished_tree_points=unpublished_tree_points,
                 ):
                     setup_allocator_context()
                     plan = plan_kv_storage(decls, page_size=4)
@@ -327,15 +336,27 @@ class TestEagleSwaRetainWindowsOnly(CustomTestCase):
                         ),
                         envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(True),
                         envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(32),
+                        envs.SGLANG_SWA_UNPUBLISHED_TREE_POINTS.override(
+                            unpublished_tree_points
+                        ),
                     ):
                         r_pub = make_alloc_req("pub") if concurrent_publisher else None
                         r = make_alloc_req("eagle")
                         r.extend_end = len(prompt)
                         cache.advance_unpublished_req(r)
+
+                        def assert_interior_prefixes() -> None:
+                            for pos, key in fork_keys:
+                                match = cache.match_prefix(MatchPrefixParams(key=key))
+                                self.assertEqual(match.device_prefix_len, pos)
+
+                        if unpublished_tree_points:
+                            assert_interior_prefixes()
                         if r_pub is not None:
                             r_pub.extend_end = len(prompt)
                             cache.checkpoint(r_pub, up_to=len(prompt))
                         cache.checkpoint(r, up_to=len(prompt))
+                        assert_interior_prefixes()
                         self.assertEqual(r.kv.retained_window_ranges("window_16"), [])
                         self.assertEqual(storage.accounting_violations(), [])
                         if r_pub is not None:
