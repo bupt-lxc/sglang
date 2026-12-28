@@ -95,6 +95,9 @@ from sglang.srt.entrypoints.openai.serving_base import (
     OpenAIServingBase,
     request_chat_template_error,
 )
+from sglang.srt.entrypoints.openai.serving_deepseek_recipe import (
+    DeepSeekRecipeChatEncodingAdapter,
+)
 from sglang.srt.entrypoints.openai.sse_utils import build_sse_content
 from sglang.srt.entrypoints.openai.tool_call_constraint_cache import (
     ToolCallConstraintCache,
@@ -1673,6 +1676,14 @@ class OpenAIServingChat(OpenAIServingBase):
             and request.messages
             and request.messages[-1].role == "assistant"
         ):
+            if self.chat_encoding_spec in ("dsv4", "dsv41"):
+                return (
+                    InitialReasoningState.OPEN
+                    if require_reasoning
+                    else InitialReasoningState.CLOSED
+                )
+            if self.chat_encoding_spec == "dsv32" and require_reasoning:
+                return InitialReasoningState.OPEN
             if request._inline_reasoning_open is not None:
                 return (
                     InitialReasoningState.OPEN
@@ -3291,7 +3302,6 @@ class OpenAIServingChat(OpenAIServingBase):
 
         self._patch_reasoning_skip_special_tokens(request)
 
-        thinking_mode = self._get_reasoning_from_request(request)
         effective_tools = self._effective_tools(request)
 
         tools = None
@@ -3320,6 +3330,8 @@ class OpenAIServingChat(OpenAIServingBase):
             )
         else:
             result = self._apply_conversation_template(request, is_multimodal)
+
+        thinking_mode = self._get_reasoning_from_request(request)
 
         # Share one prompt-derived state across XGrammar and inline output parsing.
         prompt_opens_reasoning = False
@@ -5519,14 +5531,38 @@ class OpenAIServingChat(OpenAIServingBase):
             # Mirrors DeepSeekRecipe.parse_start: a task outside
             # TASKS_AFTER_HEADER replaces the think header, so the output is
             # answer-only whatever the resolved thinking setting.
-            return self._thinking_requested(request) and (
-                request.task is None or request.task in TASKS_AFTER_HEADER
-            )
+            if isinstance(self._encoding_adapter, DeepSeekRecipeChatEncodingAdapter):
+                return self._encoding_adapter.starts_in_reasoning(request)
+            if not (
+                self._thinking_requested(request)
+                and (request.task is None or request.task in TASKS_AFTER_HEADER)
+            ):
+                return False
+            if chat_encoding.continues_final_assistant(
+                last_role=request.messages[-1].role if request.messages else None,
+                continue_final_message=request.continue_final_message,
+            ):
+                if request.task is not None:
+                    return False
+                last = request.messages[-1]
+                return (
+                    isinstance(last, ChatCompletionMessageGenericParam)
+                    and bool(last.reasoning_content)
+                    and not last.content
+                )
+            return True
 
         if self.chat_encoding_spec == "dsv32":
             # The dsv32 encoder opens the prompt's thinking block from the
             # same resolved setting (_apply_jinja_template), like dsv4/dsv41.
-            return self._thinking_requested(request)
+            if not self._thinking_requested(request):
+                return False
+            if chat_encoding.continues_final_assistant(
+                last_role=request.messages[-1].role if request.messages else None,
+                continue_final_message=request.continue_final_message,
+            ):
+                return self._continues_open_reasoning(request, force_reasoning=True)
+            return True
 
         if (
             self.chat_encoding_spec == "ergo"
