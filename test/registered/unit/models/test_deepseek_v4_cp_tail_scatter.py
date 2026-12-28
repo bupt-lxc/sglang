@@ -53,15 +53,11 @@ class TestScatterTailRows(unittest.TestCase):
         rows = torch.tensor([[10.0], [20.0], [99.0]])
 
         out = _scatter_tail_rows(tail, rows, num_tokens=4, zero=True)
-        self.assertTrue(
-            torch.equal(out, torch.tensor([[0.0], [0.0], [10.0], [20.0]]))
-        )
+        self.assertTrue(torch.equal(out, torch.tensor([[0.0], [0.0], [10.0], [20.0]])))
 
         out = _scatter_tail_rows(tail, rows, num_tokens=6, zero=True)
         self.assertTrue(
-            torch.equal(
-                out, torch.tensor([[0.0], [0.0], [10.0], [20.0], [0.0], [0.0]])
-            )
+            torch.equal(out, torch.tensor([[0.0], [0.0], [10.0], [20.0], [0.0], [0.0]]))
         )
 
 
