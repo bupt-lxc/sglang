@@ -144,7 +144,8 @@ def _fused_moe_lora_kernel(
 
     # get a_ptrs,b_ptrs
     a_ptrs = cur_a_ptr + (
-        offs_token[:, None] // top_k * stride_am + offs_k[None, :] * stride_ak
+        (offs_token[:, None] // top_k).to(tl.int64) * stride_am
+        + offs_k[None, :] * stride_ak
     )
 
     b_ptrs = (
