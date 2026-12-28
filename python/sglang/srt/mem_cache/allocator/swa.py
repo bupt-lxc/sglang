@@ -984,6 +984,12 @@ class PureSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
                 else:
                     regions.free_run(int(free_index[0]))
             return
+        if self.page_major and self.page_size > 1:
+            self.swa_attn_allocator.free_segment(free_index, start_pos=start_pos)
+            assert (
+                self.swa_attn_allocator.available_size() <= self.swa_attn_allocator.size
+            )
+            return
         self.free_swa(free_index)
 
     def free_full(self, free_index: torch.Tensor):
@@ -1007,20 +1013,39 @@ class PureSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
             return
         # Single pool: the parent's split into an SWA and a full half would
         # release the same slots twice.
+        if self.page_major and self.page_size > 1:
+            self.swa_attn_allocator.free_segment(free_index, start_pos=start_pos)
+            assert (
+                self.swa_attn_allocator.available_size() <= self.swa_attn_allocator.size
+            )
+            return
         self.free(free_index)
 
     def free_full_segment(self, free_index: torch.Tensor, *, start_pos: int):
         return
 
-    # Not inherited: the SWA parent's hooks drive the SWA piles and the full
-    # allocator's group, which this pure-SWA variant does not have.
+    # Skip the parent's dual-pool SWA piles; forward the group only for the
+    # paged non-ring allocator so grouped segment frees stay sync-free.
     def free_group_begin(self):
         BaseTokenToKVPoolAllocator.free_group_begin(self)
+        if ring_regions_of(self) is None and self.page_major and self.page_size > 1:
+            self.swa_attn_allocator.free_group_begin()
 
     def free_group_end(self):
         pending, self.free_group = self.free_group, None
-        if pending:
-            self.free(torch.cat(pending))
+        delegate_group = (
+            ring_regions_of(self) is None and self.page_major and self.page_size > 1
+        )
+        try:
+            if pending:
+                self.free(torch.cat(pending))
+        finally:
+            if delegate_group:
+                self.swa_attn_allocator.free_group_end()
+        if delegate_group:
+            assert (
+                self.swa_attn_allocator.available_size() <= self.swa_attn_allocator.size
+            )
 
     def clear(self):
         self.swa_attn_allocator.clear()
