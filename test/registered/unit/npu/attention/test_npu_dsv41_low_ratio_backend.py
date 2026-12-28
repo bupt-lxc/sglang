@@ -2380,9 +2380,7 @@ class TestEagerGraphMetadataParity(CustomTestCase):
                 metadata_key=2, forward_batch=fb, in_capture=True
             )
             self.assertEqual(metadata.block_tables.tolist(), [[1, 2, 0], [3, 4, 0]])
-            self.assertEqual(
-                metadata.block_tables_swa.tolist(), [[2, 4, 0], [6, 8, 0]]
-            )
+            self.assertEqual(metadata.block_tables_swa.tolist(), [[2, 4, 0], [6, 8, 0]])
 
 
 class TestVerifyGraphGuards(CustomTestCase):
