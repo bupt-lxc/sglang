@@ -3956,10 +3956,11 @@ def _scatter_tail_rows(
         if zero
         else rows.new_empty((num_tokens, rows.shape[1]))
     )
+    n = tail.token_indices.shape[0]
     if tail.contiguous_start is not None:
-        full[tail.contiguous_start : tail.contiguous_start + rows.shape[0]].copy_(rows)
+        full[tail.contiguous_start : tail.contiguous_start + n].copy_(rows[:n])
     else:
-        full[tail.token_indices] = rows[: tail.token_indices.shape[0]]
+        full[tail.token_indices] = rows[:n]
     return full
 
 

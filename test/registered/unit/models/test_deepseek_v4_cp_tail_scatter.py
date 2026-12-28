@@ -42,6 +42,28 @@ class TestScatterTailRows(unittest.TestCase):
         self.assertEqual(out[:2].abs().sum().item(), 0.0)
         self.assertTrue(torch.equal(out[2:], torch.tensor([[10.0], [20.0]])))
 
+    def test_contiguous_tail_slices_padded_rows(self):
+        """Contiguous tail scatter copies only real token_indices rows and ignores trailing padding rows."""
+        tail = _tail(
+            token_indices=torch.tensor([2, 3]),
+            positions=torch.tensor([2, 3, 0]),
+            contiguous_start=2,
+            pad_rows=1,
+        )
+        rows = torch.tensor([[10.0], [20.0], [99.0]])
+
+        out = _scatter_tail_rows(tail, rows, num_tokens=4, zero=True)
+        self.assertTrue(
+            torch.equal(out, torch.tensor([[0.0], [0.0], [10.0], [20.0]]))
+        )
+
+        out = _scatter_tail_rows(tail, rows, num_tokens=6, zero=True)
+        self.assertTrue(
+            torch.equal(
+                out, torch.tensor([[0.0], [0.0], [10.0], [20.0], [0.0], [0.0]])
+            )
+        )
+
 
 class TestFinalizeDsparkAux(unittest.TestCase):
     def _packer(self):
