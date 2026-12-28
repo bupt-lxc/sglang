@@ -145,6 +145,7 @@ impl OpenAiChat {
         let rendered = RenderedChat {
             prompt,
             continuation,
+            add_special_tokens: formatter.adds_special_tokens_on_encode(),
             ids: None,
         };
         let ids = rendered.encode(&*self.tokenizer).ok()?;
@@ -478,8 +479,8 @@ mod tests {
 
     use super::super::test_utils::{
         answering_app_state_built, answering_app_state_with, answering_app_state_with_item,
-        answering_app_state_with_request, body_json, checkpoint_formatter, chunk, oneshot,
-        openai_request_log, post_json, sse_frames, with_cached_tokens,
+        answering_app_state_with_request, body_json, chatml_formatter, checkpoint_formatter, chunk,
+        oneshot, openai_request_log, post_json, sse_frames, with_cached_tokens,
     };
     use super::*;
     use crate::message::request::RequestKind;
@@ -504,6 +505,36 @@ mod tests {
     /// The mocked core ignores the prompt ids.
     fn tokenizer() -> Tokenizer {
         Tokenizer::from_file(tokenizer_path()).unwrap()
+    }
+
+    /// Lowered legacy templates emit BOS during tokenization, while Jinja templates do not.
+    #[test]
+    fn legacy_lowering_keeps_bos() {
+        let tokenizer = Arc::new(
+            DynamoTokenizer::load(
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../sglang-processor/tests/fixtures/tiny-chat/tokenizer.json"
+                ),
+                None,
+            )
+            .unwrap(),
+        );
+        let args = ServerArgs::default();
+        let legacy = chatml_formatter();
+        let jinja = checkpoint_formatter(&json!({}), "{{ messages[0].content }}");
+        let openai = OpenAiChat::new(&args, &legacy, tokenizer);
+        let body = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        for (formatter, expect_bos) in [(&legacy, true), (&jinja, false)] {
+            let ids = openai
+                .render(formatter, &body, &std::collections::HashMap::new())
+                .unwrap();
+            assert!(!ids.is_empty());
+            assert_eq!(ids.first() == Some(&1), expect_bos);
+        }
     }
 
     async fn chat(body: Value) -> Value {

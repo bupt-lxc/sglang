@@ -1268,6 +1268,7 @@ fn dumps_hold_the_chat_prompt() {
         chat_prompt: Some(Box::new(crate::message::request::RenderedChat {
             prompt: sglang_processor::dynamo_renderer::RenderedPrompt::text("<user>hi".into()),
             continuation: " there".into(),
+            add_special_tokens: false,
             ids: None,
         })),
         ..Default::default()
