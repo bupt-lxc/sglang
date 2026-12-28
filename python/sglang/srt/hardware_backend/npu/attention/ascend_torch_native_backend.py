@@ -154,26 +154,6 @@ class AscendTorchNativeAttnBackend:
 
             per_req_query = query[:, start_q:end_q, :]
 
-            # SWA crops the front of the KV window, so the redundant query
-            # tensor must match the cropped window to keep Q.len == K.len for
-            # the causal mask. In cross-attention (and non-SWA self-attention)
-            # the original sizing — text seq len — must be preserved, since Q
-            # (text) and KV (encoder) lengths legitimately differ there.
-            if is_swa_self_attn:
-                redundant_len = atten_end_kv - atten_start_kv
-                query_start_idx = max(prefill_seq_len_q - atten_start_kv, 0)
-            else:
-                redundant_len = int(seq_lens[seq_idx].item())
-                query_start_idx = prefill_seq_len_q
-
-            per_req_query_redundant = torch.zeros(
-                (per_req_query.shape[0], redundant_len, per_req_query.shape[2]),
-                dtype=per_req_query.dtype,
-                device=per_req_query.device,
-            )
-
-            per_req_query_redundant[:, query_start_idx:, :] = per_req_query
-
             # get key and value from cache. per_req_tokens contains the kv cache
             # index for each token in the sequence.
             req_pool_idx = req_pool_indices[seq_idx]
@@ -223,6 +203,26 @@ class AscendTorchNativeAttnBackend:
                 output[start_q:end_q] = result.squeeze(0).movedim(1, 0)
                 start_q, start_kv = end_q, end_kv
                 continue
+
+            # SWA crops the front of the KV window, so the redundant query
+            # tensor must match the cropped window to keep Q.len == K.len for
+            # the causal mask. In cross-attention (and non-SWA self-attention)
+            # the original sizing — text seq len — must be preserved, since Q
+            # (text) and KV (encoder) lengths legitimately differ there.
+            if is_swa_self_attn:
+                redundant_len = atten_end_kv - atten_start_kv
+                query_start_idx = max(prefill_seq_len_q - atten_start_kv, 0)
+            else:
+                redundant_len = int(seq_lens[seq_idx].item())
+                query_start_idx = prefill_seq_len_q
+
+            per_req_query_redundant = torch.zeros(
+                (per_req_query.shape[0], redundant_len, per_req_query.shape[2]),
+                dtype=per_req_query.dtype,
+                device=per_req_query.device,
+            )
+
+            per_req_query_redundant[:, query_start_idx:, :] = per_req_query
 
             if logit_cap > 0:
                 per_req_out_redundant = (
