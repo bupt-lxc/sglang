@@ -18,8 +18,18 @@ from sglang.multimodal_gen.runtime.server_args.auto_tune import (
     ServerArgsAutoTuner,
     _estimate_component_resident_bytes,
 )
+from sglang.multimodal_gen.test.unit.conftest import mock_cuda_platform
 
 _AUTO_TUNE = "sglang.multimodal_gen.runtime.server_args.auto_tune"
+_QWEN_FP8_SIZES = {
+    "transformer": ComponentWeightSize(
+        num_params=20_430_402_408,
+        stored_bytes=int(27.51 * 1024**3),
+        fp8_params=11_324_620_800,
+    ),
+    "text_encoder": (8_292_166_656, int(15.45 * 1024**3)),
+    "vae": (126_892_531, int(0.24 * 1024**3)),
+}
 
 
 def _write_fp8_pipeline(root: Path) -> None:
@@ -103,18 +113,7 @@ def test_estimate_component_resident_bytes_native_vs_fallback() -> None:
 
 
 def test_auto_tuner_fits_fp8_components_resident_with_memory_safety() -> None:
-    gib = 1024**3
     # ~43.2 GiB total (27.5 GiB FP8+BF16 DiT + 15.5 GiB BF16 TE + 0.24 GiB VAE)
-    qwen_fp8_sizes = {
-        "transformer": ComponentWeightSize(
-            num_params=20_430_402_408,
-            stored_bytes=int(27.51 * gib),
-            fp8_params=11_324_620_800,
-        ),
-        "text_encoder": (8_292_166_656, int(15.45 * gib)),
-        "vae": (126_892_531, int(0.24 * gib)),
-    }
-
     tuner = ServerArgsAutoTuner(
         ServerArgs(
             model_path="/fake/qwen-image-fp8",
@@ -123,7 +122,9 @@ def test_auto_tuner_fits_fp8_components_resident_with_memory_safety() -> None:
         )
     )
     with (
-        patch(f"{_AUTO_TUNE}.checkpoint_component_sizes", return_value=qwen_fp8_sizes),
+        patch(
+            f"{_AUTO_TUNE}.checkpoint_component_sizes", return_value=_QWEN_FP8_SIZES
+        ),
         patch(f"{_AUTO_TUNE}.current_platform") as platform,
         patch.object(tuner, "_get_min_available_device_memory_gb") as available,
     ):
@@ -143,3 +144,55 @@ def test_auto_tuner_fits_fp8_components_resident_with_memory_safety() -> None:
             platform.has_device_capability.return_value = native
             available.return_value = gib_free
             assert tuner._fits_all_components_resident() is fits, (native, gib_free)
+
+
+def test_auto_tuner_rocm_fp8_residency_checks_gcn_arch() -> None:
+    """ROCm FP8 residency uses 1-byte sizing only when every local GPU supports FP8."""
+    with mock_cuda_platform(memory_gb=96, available_memory_gb=96):
+        tuner = ServerArgsAutoTuner(
+            ServerArgs(
+                model_path="/fake/qwen-image-fp8",
+                pipeline_config=QwenImagePipelineConfig(),
+                performance_mode="auto",
+            )
+        )
+        tuner_2gpu = ServerArgsAutoTuner(
+            ServerArgs(
+                model_path="/fake/qwen-image-fp8",
+                pipeline_config=QwenImagePipelineConfig(),
+                performance_mode="auto",
+                num_gpus=2,
+                tp_size=1,
+                dp_size=2,
+            )
+        )
+
+    with (
+        patch(
+            f"{_AUTO_TUNE}.checkpoint_component_sizes", return_value=_QWEN_FP8_SIZES
+        ),
+        patch(f"{_AUTO_TUNE}.current_platform") as platform,
+        patch.object(
+            ServerArgsAutoTuner, "_get_min_available_device_memory_gb"
+        ) as available,
+    ):
+        platform.is_cpu.return_value = False
+        platform.is_mps.return_value = False
+        platform.is_rocm.return_value = True
+        platform.is_cuda.return_value = False
+        platform.device_shares_host_memory.return_value = False
+        available.return_value = 96
+
+        platform.get_gcn_arch_name.return_value = "gfx942:sramecc+:xnack-"
+        assert tuner._fits_all_components_resident() is True
+
+        platform.get_gcn_arch_name.return_value = "gfx1100"
+        assert tuner._fits_all_components_resident() is False
+
+        platform.get_gcn_arch_name.side_effect = lambda device_id=0: (
+            "gfx942" if device_id == 0 else "gfx1100"
+        )
+        assert tuner_2gpu._fits_all_components_resident() is False
+
+        platform.get_gcn_arch_name.side_effect = RuntimeError("unknown GPU")
+        assert tuner._fits_all_components_resident() is False
