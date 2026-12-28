@@ -35,6 +35,7 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     BORROW_CUDA_IPC_FEATURE_KEY,
     CUDA_IPC_FEATURE_COPY_EVENT_KEY,
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
+    RETAINED_CUDA_IPC_FEATURE_PROXY_KEY,
     CudaIpcTensorTransportProxy,
     MmItemMemoryPool,
     _pool_handle_cache_clear,
@@ -605,6 +606,50 @@ class TestCudaIpcTransport(CustomTestCase):
             self.assertEqual(staged.tolist(), second_expected)
             self.assertEqual(budget.live_gpu_bytes, gpu_bytes_after_first)
             torch.cuda.synchronize()
+
+        self._run_with_spawned_producer(_produce_two_pooled_tensors, consume)
+
+    def test_receive_budget_stages_unhashed_cuda_ipc_metadata_to_host(self):
+        """Unhashed host staging must preserve identities with IPC metadata."""
+        from sglang.srt.multimodal.transport.receive_budget import ReceiveFeatureBudget
+
+        def consume(payload_item):
+            feature_proxy, feature_expected, crop_proxy, crop_expected = payload_item
+            expected_feature = torch.tensor(feature_expected, dtype=torch.float32)
+            expected_crop = torch.tensor(crop_expected, dtype=torch.float32)
+            expected_item = MultimodalDataItem(
+                modality=Modality.IMAGE,
+                feature=expected_feature,
+                model_specific_data={"images_crop": expected_crop},
+            )
+            expected_item.set_pad_value()
+
+            item = MultimodalDataItem(
+                modality=Modality.IMAGE,
+                feature=feature_proxy,
+                model_specific_data={
+                    "images_crop": crop_proxy,
+                    RETAINED_CUDA_IPC_FEATURE_PROXY_KEY: feature_proxy,
+                },
+            )
+            budget = ReceiveFeatureBudget(device_index=0, gpu_budget_bytes=0)
+            mm_inputs = budget.materialize(
+                MultimodalProcessorOutput(input_ids=[3], mm_items=[item]),
+                requires_mm_token_modalities=False,
+            )
+            staged_item = mm_inputs.mm_items[0]
+            staged_crop = staged_item.model_specific_data["images_crop"]
+
+            self.assertTrue(staged_item.feature.is_pinned())
+            self.assertTrue(staged_crop.is_pinned())
+            self.assertTrue(torch.equal(staged_item.feature, expected_feature))
+            self.assertTrue(torch.equal(staged_crop, expected_crop))
+            self.assertEqual(staged_item.identity, expected_item.identity)
+            self.assertEqual(staged_item.pad_values, expected_item.pad_values)
+            self.assertIs(
+                staged_item.model_specific_data[RETAINED_CUDA_IPC_FEATURE_PROXY_KEY],
+                feature_proxy,
+            )
 
         self._run_with_spawned_producer(_produce_two_pooled_tensors, consume)
 
