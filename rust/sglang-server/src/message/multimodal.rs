@@ -166,6 +166,10 @@ mod tests {
             parse(r#"[["a", null], null, []]"#).unwrap(),
             MmDataInput::Nested(vec![Some(vec![Some(src("a")), None]), None, Some(vec![])])
         );
+        assert_eq!(
+            parse(r#"[null, ["a", "b"]]"#).unwrap(),
+            MmDataInput::Nested(vec![None, Some(vec![Some(src("a")), Some(src("b"))])])
+        );
     }
 
     /// Object items are typed `MediaRef`s: the `url` and the hints a processor

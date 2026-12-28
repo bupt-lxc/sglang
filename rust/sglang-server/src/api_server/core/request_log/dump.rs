@@ -23,7 +23,10 @@ use base64::Engine as _;
 use bytes::Bytes;
 use serde_json::{Map, Value};
 
-use super::{BatchFields, DumpBody, DumpRequest, MEDIA_FIELDS, is_watermark_secret, lock};
+use super::{
+    BatchFields, DumpBody, DumpRequest, MEDIA_FIELDS, image_batch_is_nested, is_watermark_secret,
+    lock,
+};
 use crate::message::config::RuntimeLoggingConfig;
 use crate::message::response::RequestStats;
 use crate::multi_modality::payload::is_io_source;
@@ -353,22 +356,28 @@ impl RequestClass {
     fn attributes(
         &self,
         record: &DumpRecord,
-        body: &mut Option<(Arc<DumpBody>, Map<String, Value>)>,
+        body: &mut Option<(Arc<DumpBody>, Map<String, Value>, bool)>,
     ) -> (Map<String, Value>, usize) {
         let DumpRequest {
             body: source,
             batch_index,
             ..
         } = &record.request;
-        let fields = match body.take() {
-            Some((parsed, fields)) if Arc::ptr_eq(&parsed, source) => fields,
-            _ => source.fields(&self.omit_custom_params),
+        let (fields, nested_images) = match body.take() {
+            Some((parsed, fields, nested_images)) if Arc::ptr_eq(&parsed, source) => {
+                (fields, nested_images)
+            }
+            _ => {
+                let fields = source.fields(&self.omit_custom_params);
+                let nested_images = fields.get("image_data").is_some_and(image_batch_is_nested);
+                (fields, nested_images)
+            }
         };
         let mut attributes = match *batch_index {
             Some(i) => {
                 let mut item = self.batch_fields.shared(&fields);
-                item.extend(self.batch_fields.item(&fields, i));
-                *body = Some((source.clone(), fields));
+                item.extend(self.batch_fields.item(&fields, i, nested_images));
+                *body = Some((source.clone(), fields, nested_images));
                 item
             }
             None => fields,
@@ -449,8 +458,11 @@ impl RequestDump {
     /// What each request's object holds besides its defaults.
     #[cfg(test)]
     pub(super) fn attributes(&self) -> Vec<Map<String, Value>> {
-        let of = |record| self.class.attributes(record, &mut None).0;
-        self.records.iter().map(of).collect()
+        let mut body = None;
+        self.records
+            .iter()
+            .map(|record| self.class.attributes(record, &mut body).0)
+            .collect()
     }
 
     /// Each request's output.

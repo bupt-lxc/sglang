@@ -9525,7 +9525,11 @@ impl<'de> ::serde::Deserialize<'de> for MediaInput {
                 while let Some(v) = seq.next_element::<::serde_json::Value>()? {
                     items.push(v);
                 }
-                let shape = match items.first() {
+                let first = items
+                    .iter()
+                    .find(|v| !v.is_null())
+                    .or_else(|| items.first());
+                let shape = match first {
                     None => "empty",
                     Some(::serde_json::Value::Array(inner))
                         if inner.first().is_some_and(|x| x.is_array()) =>
@@ -12718,7 +12722,11 @@ impl<'de> ::serde::Deserialize<'de> for OpenAiCompletionPrompt {
                 while let Some(v) = seq.next_element::<::serde_json::Value>()? {
                     items.push(v);
                 }
-                let shape = match items.first() {
+                let first = items
+                    .iter()
+                    .find(|v| !v.is_null())
+                    .or_else(|| items.first());
+                let shape = match first {
                     None => "empty",
                     Some(::serde_json::Value::Array(inner))
                         if inner.first().is_some_and(|x| x.is_array()) =>
@@ -17538,7 +17546,11 @@ impl<'de> ::serde::Deserialize<'de> for OpenAiEmbeddingInput {
                 while let Some(v) = seq.next_element::<::serde_json::Value>()? {
                     items.push(v);
                 }
-                let shape = match items.first() {
+                let first = items
+                    .iter()
+                    .find(|v| !v.is_null())
+                    .or_else(|| items.first());
+                let shape = match first {
                     None => "empty",
                     Some(::serde_json::Value::Array(inner))
                         if inner.first().is_some_and(|x| x.is_array()) =>
@@ -18000,7 +18012,11 @@ impl<'de> ::serde::Deserialize<'de> for OpenAiClassifyInput {
                 while let Some(v) = seq.next_element::<::serde_json::Value>()? {
                     items.push(v);
                 }
-                let shape = match items.first() {
+                let first = items
+                    .iter()
+                    .find(|v| !v.is_null())
+                    .or_else(|| items.first());
+                let shape = match first {
                     None => "empty",
                     Some(::serde_json::Value::Array(inner))
                         if inner.first().is_some_and(|x| x.is_array()) =>
@@ -18190,7 +18206,11 @@ impl<'de> ::serde::Deserialize<'de> for OpenAiClassifyProbabilities {
                 while let Some(v) = seq.next_element::<::serde_json::Value>()? {
                     items.push(v);
                 }
-                let shape = match items.first() {
+                let first = items
+                    .iter()
+                    .find(|v| !v.is_null())
+                    .or_else(|| items.first());
+                let shape = match first {
                     None => "empty",
                     Some(::serde_json::Value::Array(inner))
                         if inner.first().is_some_and(|x| x.is_array()) =>
@@ -18482,7 +18502,11 @@ impl<'de> ::serde::Deserialize<'de> for OpenAiScoreItems {
                 while let Some(v) = seq.next_element::<::serde_json::Value>()? {
                     items.push(v);
                 }
-                let shape = match items.first() {
+                let first = items
+                    .iter()
+                    .find(|v| !v.is_null())
+                    .or_else(|| items.first());
+                let shape = match first {
                     None => "empty",
                     Some(::serde_json::Value::Array(inner))
                         if inner.first().is_some_and(|x| x.is_array()) =>
@@ -18832,7 +18856,11 @@ impl<'de> ::serde::Deserialize<'de> for OpenAiScores {
                 while let Some(v) = seq.next_element::<::serde_json::Value>()? {
                     items.push(v);
                 }
-                let shape = match items.first() {
+                let first = items
+                    .iter()
+                    .find(|v| !v.is_null())
+                    .or_else(|| items.first());
+                let shape = match first {
                     None => "empty",
                     Some(::serde_json::Value::Array(inner))
                         if inner.first().is_some_and(|x| x.is_array()) =>

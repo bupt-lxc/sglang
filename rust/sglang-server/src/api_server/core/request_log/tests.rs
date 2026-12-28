@@ -1358,3 +1358,60 @@ fn unusable_logging_settings_are_refused() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Leading-null nested image batches keep per-item lists in request logs and dumps.
+#[test]
+fn batch_images_handles_leading_null_nested_batches() {
+    let all_null = serde_json::json!([null, null]);
+    assert_eq!(
+        batch_images(&all_null, 0, image_batch_is_nested(&all_null)),
+        Some((serde_json::json!([null]), "image".into()))
+    );
+
+    let body = serde_json::json!({
+        "rid": ["b0", "b1", "b2"],
+        "text": ["x", "y", "z"],
+        "image_data": [null, ["u1"], ["u2", "u3"]],
+    });
+    let expected = vec![
+        (Value::Null, Value::Null),
+        (serde_json::json!(["u1"]), "image".into()),
+        (serde_json::json!(["u2", "u3"]), "multi-images".into()),
+    ];
+
+    let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
+    let logged = RequestLog::for_test(Some(config(&fixture, "2")), false);
+    let logged_items: Vec<_> = receive_body(&logged, &body, &http::HeaderMap::new())
+        .into_iter()
+        .map(|record| {
+            (
+                record.obj.get("image_data").cloned().unwrap(),
+                record.obj.get("modalities").cloned().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(logged_items, expected);
+
+    let dir = scratch_dir();
+    let control = changeable(&dir.join("host_0.log"), false);
+    control
+        .configure(&LoggingConfig {
+            dump_requests_folder: Some(dir.to_string_lossy().into_owned()),
+            dump_requests_threshold: Some(3),
+            ..Default::default()
+        })
+        .unwrap();
+    let log = control.current().unwrap();
+    for mut record in receive_body(&log, &body, &http::HeaderMap::new()) {
+        finish(&mut record);
+    }
+
+    let dump = control.dumper().unwrap().waiting().try_recv().unwrap();
+    let dumped_items: Vec<_> = dump
+        .attributes()
+        .into_iter()
+        .map(|attrs| (attrs["image_data"].clone(), attrs["modalities"].clone()))
+        .collect();
+    assert_eq!(dumped_items, expected);
+    std::fs::remove_dir_all(dir).unwrap();
+}
