@@ -186,6 +186,7 @@ class TestDecoderReplay(CustomTestCase):
             global_num_token_non_padded=torch.tensor(4097),
             num_token_non_padded=torch.tensor(4097),
             dp_real_rows_gpu=None,
+            attn_tp_sequence_sharded=False,
         )
         layer = SimpleNamespace(
             layer_id=20,
@@ -235,6 +236,49 @@ class TestDecoderReplay(CustomTestCase):
         self.assertIs(backend.forward_metadata, full)
         self.assertIsNone(backend.tail_source_kv_layer_id)
         torch.testing.assert_close(batch.out_cache_loc, rows + 128)
+
+    def test_enter_late_layer_tail_computes_local_sharded_num_token_non_padded(self):
+        """Decoder replay tail entry assigns each attn-TP rank its local non-padded count and restores it on exit."""
+        from sglang.srt.layers.attention.dsv4.late_layer_tail import LateLayerTail
+        from sglang.srt.runtime_context import get_parallel
+
+        backend = _low_ratio_backend()
+        backend._decoder_replay = True
+        tail = LateLayerTail(
+            token_indices=torch.arange(13),
+            positions=torch.arange(16),
+            extend_seq_lens=torch.tensor([13]),
+            extend_seq_lens_cpu=[13],
+            swa_out_cache_loc=torch.arange(16),
+            pad_rows=3,
+        )
+        backend.tail_forward_metadata = SimpleNamespace(
+            late_layer_tail=tail, full_out_cache_loc=torch.arange(16)
+        )
+        fb = SimpleNamespace(
+            positions=torch.arange(20),
+            out_cache_loc=torch.arange(20),
+            global_num_token_non_padded_cpu=20,
+            global_num_token_non_padded=torch.tensor(20),
+            num_token_non_padded=torch.tensor(5),
+            dp_real_rows_gpu=None,
+            attn_tp_sequence_sharded=True,
+        )
+        for sharded, rank, expected in (
+            (True, 0, 4),
+            (True, 1, 4),
+            (True, 2, 4),
+            (True, 3, 1),
+            (False, 0, 13),
+        ):
+            fb.attn_tp_sequence_sharded = sharded
+            with get_parallel().override(attn_tp_size=4, attn_tp_rank=rank):
+                saved = backend.enter_late_layer_tail(fb)
+            self.assertEqual(fb.global_num_token_non_padded.item(), 13)
+            self.assertEqual(fb.num_token_non_padded.item(), expected)
+            backend.exit_late_layer_tail(saved, fb)
+            self.assertEqual(fb.num_token_non_padded.item(), 5)
+            self.assertEqual(fb.global_num_token_non_padded.item(), 20)
 
 
 def _seed_graph_index_page_tables(backend, *, bs, cols):
