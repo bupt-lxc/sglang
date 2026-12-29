@@ -5037,17 +5037,17 @@ class DeepseekV4AscendAttnBackend(
             max_seq_pages = (max_len + self.page_size - 1) // self.page_size
         else:
             # Mirrorless: bound by the scheduler's max_seq_len_host hint
-            # (+1 page overlap-lag slack) when available, else the full
-            # captured width.
+            # (+1 page overlap-lag slack) when available, capped by the
+            # req_to_token and captured widths.
             hint = getattr(forward_batch, "max_seq_len_host", None)
-            max_len = (
-                hint + self.page_size
-                if hint
-                else metadata.block_tables.shape[1] * self.page_size
-            )
+            req_num_pages = (
+                self.req_to_token.shape[1] + self.page_size - 1
+            ) // self.page_size
+            max_pages = min(metadata.block_tables.shape[1], req_num_pages)
+            max_len = hint + self.page_size if hint else max_pages * self.page_size
             max_seq_pages = min(
                 (max_len + self.page_size - 1) // self.page_size,
-                metadata.block_tables.shape[1],
+                max_pages,
             )
             max_len = min(max_len, max_seq_pages * self.page_size)
 

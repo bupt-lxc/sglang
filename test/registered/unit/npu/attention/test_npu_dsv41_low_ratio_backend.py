@@ -2349,6 +2349,39 @@ class TestEagerGraphMetadataParity(CustomTestCase):
                     {"raw_bs": 1, "is_idle": False, "ragged_layout": None},
                 )
 
+    def test_apply_dsv4_graph_metadata_mirrorless_bounds_by_req_to_token_width(self):
+        """Mirrorless graph metadata must not populate pages beyond req_to_token width."""
+        backend = _low_ratio_backend()
+        backend.page_size = 4
+        backend._dsv41_device_seq_lens = True
+        backend.is_hybrid_swa = True
+        backend.req_to_token = torch.tensor(
+            [[4, 5, 6, 7, 8, 9, 10, 11], [12, 13, 14, 15, 16, 17, 18, 19]],
+            dtype=torch.int32,
+        )
+        backend.full_to_swa_index_mapping = torch.arange(32, dtype=torch.int32) * 2
+        metadata = SimpleNamespace(
+            block_tables=torch.empty((2, 3), dtype=torch.int32),
+            block_tables_swa=torch.empty((2, 3), dtype=torch.int32),
+        )
+        backend.graph_metadata = {2: metadata}
+        fb = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=2,
+            req_pool_indices=torch.tensor([0, 1], dtype=torch.int64),
+            spec_info=None,
+            max_seq_len_host=None,
+        )
+        for hint in (None, 8):
+            metadata.block_tables.fill_(-1)
+            metadata.block_tables_swa.fill_(-1)
+            fb.max_seq_len_host = hint
+            backend._apply_dsv4_graph_metadata(
+                metadata_key=2, forward_batch=fb, in_capture=True
+            )
+            self.assertEqual(metadata.block_tables.tolist(), [[1, 2, 0], [3, 4, 0]])
+            self.assertEqual(metadata.block_tables_swa.tolist(), [[2, 4, 0], [6, 8, 0]])
+
 
 class TestVerifyGraphGuards(CustomTestCase):
     """The verify replay seam and the startup spec gate.
