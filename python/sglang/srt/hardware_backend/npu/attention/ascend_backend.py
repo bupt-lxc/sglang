@@ -463,24 +463,6 @@ class AscendAttnBackend(AttentionBackend):
             )
         parallel = get_parallel()
         self.attn_cp_size = parallel.attn_cp_size
-        self.use_flash_attn = self._can_use_flash_attn(model_runner)
-        if self.use_flash_attn:
-            from sgl_kernel_npu.operators.attention import (
-                flash_attn,
-                flash_attn_metadata,
-            )
-
-            self.flash_attn = flash_attn
-            self.flash_attn_metadata = flash_attn_metadata
-            self.flash_attn_num_heads = (
-                model_runner.model_config.get_num_attention_heads(
-                    get_parallel().attn_tp_size
-                )
-            )
-            self.flash_attn_num_kv_heads = model_runner.model_config.get_num_kv_heads(
-                get_parallel().attn_tp_size
-            )
-            self.flash_attn_head_dim = model_runner.model_config.head_dim
         # Only DSA models (GLM-5.2, DeepSeek-V3-DSA, ...) consume the per-token DSA
         # CP metadata built by prepare_dsa_cp_metadata; V4 keeps its own variant.
         self.use_dsa = is_deepseek_dsa(model_runner.model_config.hf_config)
@@ -491,6 +473,8 @@ class AscendAttnBackend(AttentionBackend):
         self.dense_mla_dcp_target = dense_mla and self.dcp_size > 1
         self.dsa_dcp_target = self.use_dsa and self.dcp_size > 1
         self.use_decode_indexer_request_shard = parallel.attn_tp_size > 1
+        self.use_alibi = False
+        self.use_native_sdpa = False
         if self.use_mla:
             self.nope_padding_dtype = self.model_dtype or torch.bfloat16
             if (
@@ -693,6 +677,32 @@ class AscendAttnBackend(AttentionBackend):
             and self.token_to_kv_pool.swa_layer_nums > 0
         )
 
+        # dllm model config
+        self.dllm_config = DllmConfig.from_server_args(model_runner.server_args)
+        self.is_dllm_model = False
+        if self.dllm_config is not None:
+            self.is_dllm_model = True
+            self.dllm_block_size = self.dllm_config.block_size
+
+        self.use_flash_attn = self._can_use_flash_attn(model_runner)
+        if self.use_flash_attn:
+            from sgl_kernel_npu.operators.attention import (
+                flash_attn,
+                flash_attn_metadata,
+            )
+
+            self.flash_attn = flash_attn
+            self.flash_attn_metadata = flash_attn_metadata
+            self.flash_attn_num_heads = (
+                model_runner.model_config.get_num_attention_heads(
+                    get_parallel().attn_tp_size
+                )
+            )
+            self.flash_attn_num_kv_heads = model_runner.model_config.get_num_kv_heads(
+                get_parallel().attn_tp_size
+            )
+            self.flash_attn_head_dim = model_runner.model_config.head_dim
+
         if not envs.SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS.get():
             # FIA host IntArrays consume the CPU mirror; keep it on instead of
             # crashing later. Hybrid SWA is allowed through for dsv4 experiments.
@@ -726,28 +736,33 @@ class AscendAttnBackend(AttentionBackend):
                     self.q_head_num_padding = num
                     break
 
-        # dllm model config
-        self.dllm_config = DllmConfig.from_server_args(model_runner.server_args)
-        self.is_dllm_model = False
-        if self.dllm_config is not None:
-            self.is_dllm_model = True
-            self.dllm_block_size = self.dllm_config.block_size
-
     def _can_use_flash_attn(self, model_runner: ModelRunner) -> bool:
-        # Keep masks and non-causal DFlash draft attention on FIA.
+        # Keep dLLM, ALiBi, softcap, masks, non-decoder, and asymmetric dims off flash_attn.
         return (
             envs.SGLANG_NPU_USE_CANN_FLASH_ATTN.get()
             and self.attn_cp_size <= 1
             and not self.use_mla
             and not self.use_quant_flash_attn
+            and not self.use_alibi
+            and not self.is_dllm_model
+            and not self.use_native_sdpa
+            and not self.prefill_aware_swa
             and not model_runner.spec_algorithm.is_ngram()
             and not model_runner.spec_algorithm.is_dflash_family()
             and not model_runner.is_hybrid_swa
             and not model_runner.model_config.has_attention_sinks
             and not any(
                 isinstance(layer, RadixAttention)
-                and layer.sliding_window_size is not None
-                and layer.sliding_window_size >= 0
+                and (
+                    (
+                        layer.sliding_window_size is not None
+                        and layer.sliding_window_size >= 0
+                    )
+                    or layer.attn_type != AttentionType.DECODER
+                    or layer.is_cross_attention
+                    or bool(layer.logit_cap)
+                    or layer.qk_head_dim != layer.v_head_dim
+                )
                 for layer in chain(
                     model_runner.model.modules(),
                     # The Transformers backend stores its attention layers in a dict.
