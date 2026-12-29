@@ -165,7 +165,13 @@ class ReceiveFeatureBudget:
                         ),
                         modality=item.modality.name,
                         input_format=item.format.name,
-                        metadata=item.model_specific_data,
+                        metadata={
+                            extra_key: self._gpu_view(extra_value)
+                            for extra_key, extra_value in (
+                                item.model_specific_data.items()
+                            )
+                            if extra_key != RETAINED_CUDA_IPC_FEATURE_PROXY_KEY
+                        },
                         namespace=item.processor_fingerprint,
                     )
                 )
