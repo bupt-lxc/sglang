@@ -36,6 +36,7 @@ from sglang.srt.parser.deepseek_recipe_output import (
 from sglang.srt.parser.deepseek_recipe_renderer import (
     BUDGET_TIER,
     DeepSeekRecipe,
+    load_deepseek_recipe,
     loaded_tools,
     parse_effort_budget,
 )
@@ -115,6 +116,17 @@ class DeepSeekRecipeChatEncodingAdapter:
 
     def validate_request(self, request: ChatCompletionRequest) -> Optional[str]:
         return None
+
+    def starts_in_reasoning(self, request: ChatCompletionRequest) -> bool:
+        stage = self.deepseek_recipe.parse_start(
+            thinking=self._hooks.thinking_requested(request),
+            task=request.task,
+            continued=_continued_assistant_turn(request),
+        )
+        return (
+            stage is not None
+            and stage != load_deepseek_recipe().ThinkingInitialStage.ContentContinuation
+        )
 
     @property
     def native_encoder(self) -> Optional[DeepSeekRecipeChatEncodingAdapter]:
@@ -409,26 +421,12 @@ class DeepSeekRecipeChatEncodingAdapter:
         self, request: ChatCompletionRequest
     ) -> DeepSeekRecipeOutputParser:
         response_format = request.response_format
-        continued = (
-            _trailing_assistant_turn(
-                _null_content_as_empty(
-                    [
-                        message.model_dump(
-                            exclude_unset=True, by_alias=True, mode="json"
-                        )
-                        for message in request.messages[-1:]
-                    ]
-                )
-            )
-            if request.continue_final_message
-            else None
-        )
         return DeepSeekRecipeOutputParser(
             self.deepseek_recipe,
             thinking_stage=self.deepseek_recipe.parse_start(
                 thinking=self._hooks.thinking_requested(request),
                 task=request.task,
-                continued=continued,
+                continued=_continued_assistant_turn(request),
             ),
             parse_tool_calls=request.task is None
             and self._hooks.tool_call_parsing_active(request),
@@ -505,6 +503,21 @@ def _null_content_as_empty(messages: list[dict[str, Any]]) -> list[dict[str, Any
         message if message.get("content") is not None else {**message, "content": ""}
         for message in messages
     ]
+
+
+def _continued_assistant_turn(
+    request: ChatCompletionRequest,
+) -> Optional[dict[str, Any]]:
+    if not request.continue_final_message:
+        return None
+    return _trailing_assistant_turn(
+        _null_content_as_empty(
+            [
+                message.model_dump(exclude_unset=True, by_alias=True, mode="json")
+                for message in request.messages[-1:]
+            ]
+        )
+    )
 
 
 def _trailing_assistant_turn(

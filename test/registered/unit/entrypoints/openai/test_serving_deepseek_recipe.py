@@ -35,10 +35,12 @@ def _serving(
 
     reset_context()
     test.addCleanup(reset_context)
+    reasoning_parser = server_args.pop("reasoning_parser", "deepseek-v41")
+    tool_call_parser = server_args.pop("tool_call_parser", "deepseekv41")
     args = ServerArgs(
         model_path="dummy",
-        reasoning_parser="deepseek-v41",
-        tool_call_parser="deepseekv41",
+        reasoning_parser=reasoning_parser,
+        tool_call_parser=tool_call_parser,
         **server_args,
     )
     publish(args, role="tokenizer")
@@ -340,6 +342,76 @@ class TestHandlerRequestSemantics(CustomTestCase):
                 processed = chat._process_messages(request, False)
                 self.assertEqual(think in processed.prompt_ids, expected)
                 self.assertEqual(processed.require_reasoning, expected)
+
+    def test_continued_assistant_message_gates_like_parse_start(self):
+        """Continued assistant turns gate reasoning and initial state to match where generation resumes."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+        from sglang.srt.managers.req_types import InitialReasoningState
+
+        reasoning_turn = {
+            "role": "assistant",
+            "reasoning_content": "step 1",
+            "content": "",
+        }
+        groups = (
+            (
+                {},
+                (
+                    (
+                        "dsv41_literal_think",
+                        {"role": "assistant", "content": "<think>Hello", "prefix": True},
+                        {},
+                        False,
+                    ),
+                    (
+                        "dsv41_reasoning",
+                        reasoning_turn,
+                        {"continue_final_message": True},
+                        True,
+                    ),
+                ),
+            ),
+            (
+                {"reasoning_parser": "deepseek-v3", "tool_call_parser": "deepseekv32"},
+                (
+                    (
+                        "dsv32_closed",
+                        {
+                            "role": "assistant",
+                            "content": [{"type": "text", "text": "done</think>Hello"}],
+                            "prefix": True,
+                        },
+                        {},
+                        False,
+                    ),
+                    (
+                        "dsv32_open",
+                        reasoning_turn,
+                        {"continue_final_message": True},
+                        True,
+                    ),
+                ),
+            ),
+        )
+        for server_args, cases in groups:
+            serving = _serving(self, self.tokenizer, **server_args)
+            for kind, assistant, fields, expected in cases:
+                with self.subTest(kind=kind):
+                    request = ChatCompletionRequest(
+                        messages=[{"role": "user", "content": "hi"}, assistant],
+                        chat_template_kwargs={"thinking": True},
+                        **fields,
+                    )
+                    adapted, _ = serving._convert_to_internal_request(request)
+                    self.assertEqual(adapted.require_reasoning, expected)
+                    self.assertEqual(
+                        adapted.initial_reasoning_state,
+                        (
+                            InitialReasoningState.OPEN
+                            if expected
+                            else InitialReasoningState.CLOSED
+                        ),
+                    )
 
     def test_reasoning_effort_matches_across_endpoints(self):
         from sglang.srt.entrypoints.openai.protocol import (
