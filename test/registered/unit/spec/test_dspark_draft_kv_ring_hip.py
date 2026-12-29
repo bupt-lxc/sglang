@@ -60,7 +60,9 @@ GQA_DRAFT = SimpleNamespace(
 )
 
 
-def _make_triton_backend(*, window):
+def _make_triton_backend(
+    *, window, is_draft_worker=False, spec_algorithm=SpeculativeAlgorithm.NONE
+):
     pool = SimpleNamespace(
         start_layer=0,
         layer_num=1,
@@ -83,8 +85,8 @@ def _make_triton_backend(*, window):
         device="cpu",
         gpu_id=0,
         page_size=1,
-        is_draft_worker=False,
-        spec_algorithm=SpeculativeAlgorithm.NONE,
+        is_draft_worker=is_draft_worker,
+        spec_algorithm=spec_algorithm,
         sliding_window_size=window,
         token_to_kv_pool=pool,
         token_to_kv_pool_allocator=None,
@@ -557,6 +559,51 @@ class TestDSparkDraftKVRingHipUnit(CustomTestCase):
                 backend, lens, lens, 1, with_offsets=False, graph=False, aligned=False
             )
         )
+
+    def test_dspark_ring_skips_unused_cuda_graph_kv_indices(self):
+        """Ring-backed DSpark graphs keep window rails and omit full-context buffers."""
+        ring = SimpleNamespace()
+        max_bs, max_num_tokens = 4, 8
+        with (
+            patch.object(triton_backend, "_is_hip", True),
+            patch.object(triton_backend, "is_gfx95_supported", return_value=False),
+            patch.object(
+                triton_backend,
+                "_hip",
+                SimpleNamespace(
+                    init_m31_draft=lambda *args: None,
+                    init_inkling2_state=lambda *args: None,
+                ),
+                create=True,
+            ),
+        ):
+            backend = _make_triton_backend(
+                window=WINDOW,
+                is_draft_worker=True,
+                spec_algorithm=SpeculativeAlgorithm.DSPARK,
+            )
+            backend.set_draft_kv_ring(ring)
+            backend.init_cuda_graph_state(max_bs, max_num_tokens)
+            self.assertFalse(backend.runs_decode)
+            self.assertTrue(backend.verify_reads_window_kv_only)
+            self.assertEqual(backend.cuda_graph_kv_indices.numel(), 0)
+            self.assertEqual(backend.cuda_graph_attn_logits.numel(), 0)
+            self.assertEqual(
+                backend.cuda_graph_window_kv_indices["full"].numel(),
+                max_num_tokens * WINDOW,
+            )
+
+            unbound = _make_triton_backend(
+                window=WINDOW,
+                is_draft_worker=True,
+                spec_algorithm=SpeculativeAlgorithm.DSPARK,
+            )
+            unbound.init_cuda_graph_state(max_bs, max_num_tokens)
+            self.assertFalse(unbound.verify_reads_window_kv_only)
+            self.assertEqual(
+                unbound.cuda_graph_kv_indices.numel(),
+                max_num_tokens * unbound.max_kv_len,
+            )
 
     def test_ring_is_rejected_where_it_has_no_reader_or_writer(self):
         """Non-Triton backends, PD disaggregation, unified memory, and draft_window_size are rejected."""
