@@ -683,9 +683,10 @@ fn emit_untagged(
                         ty = msg_ty.expect("seq arm is a message")
                     ));
                 } else {
-                    // Several array-shaped arms: the first element's shape
-                    // picks the arm (an array element is told from an array
-                    // of arrays by one more level), `[]` is the first
+                    // Several array-shaped arms: the first non-null element's
+                    // shape picks the arm (falling back to the first element
+                    // when all are null; an array element is told from an
+                    // array of arrays by one more level), `[]` is the first
                     // declared arm, and a shape two arms take goes to the
                     // first declared.
                     let mut claims: Vec<(&'static str, &model::VariantModel)> = Vec::new();
@@ -745,7 +746,8 @@ fn emit_untagged(
                 while let Some(v) = seq.next_element::<::serde_json::Value>()? {{
                     items.push(v);
                 }}
-                let shape = match items.first() {{
+                let first = items.iter().find(|v| !v.is_null()).or_else(|| items.first());
+                let shape = match first {{
                     None => "empty",
                     Some(::serde_json::Value::Array(inner)) if inner.first().is_some_and(|x| x.is_array()) => "seq2",
                     Some(::serde_json::Value::Array(_)) => "seq",

@@ -434,13 +434,14 @@ impl RequestLog {
             Some(logger) if batch => logger.batch_fields.shared(&fields),
             _ => Map::new(),
         });
+        let nested_images = fields.get("image_data").is_some_and(image_batch_is_nested);
         let mut items = Vec::with_capacity(requests.len());
         let mut dumps = Vec::with_capacity(requests.len());
         for (i, request) in requests.iter().enumerate() {
             let mut item = Map::new();
             if let Some(logger) = &self.logger {
                 item = match batch {
-                    true => logger.batch_fields.item(&fields, i),
+                    true => logger.batch_fields.item(&fields, i, nested_images),
                     false => std::mem::take(&mut fields),
                 };
                 if item.get("sampling_params").is_none_or(Value::is_null) {
@@ -602,15 +603,20 @@ impl PyObj {
     }
 }
 
+/// Whether a batch `image_data` array already holds per-item image lists.
+fn image_batch_is_nested(images: &Value) -> bool {
+    matches!(images, Value::Array(lists) if lists.iter().any(Value::is_array))
+}
+
 /// Python `_normalize_image_data` for item `i` of a batch: its images as a
 /// list, and the `modalities` entry that sets; `None` when the batch has no
 /// images, which leaves both fields as the client sent them.
-fn batch_images(images: &Value, i: usize) -> Option<(Value, Value)> {
+fn batch_images(images: &Value, i: usize, nested: bool) -> Option<(Value, Value)> {
     Some(match images {
         Value::Null => return None,
         Value::Array(lists) if lists.is_empty() => return None,
         // One list per item already.
-        Value::Array(lists) if lists[0].is_array() => {
+        Value::Array(lists) if nested => {
             let images = lists.get(i)?.clone();
             let modality = match &images {
                 Value::Array(list) if list.len() > 1 => "multi-images".into(),
@@ -1409,7 +1415,12 @@ impl BatchFields {
     /// Item `i`'s own fields of a batch body, as Python's `obj[i]` takes
     /// them: its entry of each per-item field, its images as a list with
     /// their modality.
-    fn item(&self, fields: &Map<String, Value>, i: usize) -> Map<String, Value> {
+    fn item(
+        &self,
+        fields: &Map<String, Value>,
+        i: usize,
+        nested_images: bool,
+    ) -> Map<String, Value> {
         let mut item: Map<String, Value> = fields
             .iter()
             .filter_map(|(name, value)| {
@@ -1426,7 +1437,7 @@ impl BatchFields {
             .collect();
         if let Some((images, modality)) = fields
             .get("image_data")
-            .and_then(|images| batch_images(images, i))
+            .and_then(|images| batch_images(images, i, nested_images))
         {
             item.insert("image_data".into(), images);
             item.insert("modalities".into(), modality);
