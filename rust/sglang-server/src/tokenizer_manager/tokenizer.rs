@@ -405,8 +405,8 @@ mod tests {
         }
     }
 
-    /// Plain text keeps the tokenizer's specials; a rendered chat encodes without
-    /// them (Python's `add_special_tokens=False`), and its continuation loses its BOS.
+    /// Plain text and legacy rendered chats keep the tokenizer's specials; Jinja
+    /// chats encode without them, and continuations drop one leading BOS.
     #[test]
     fn rendered_prompts_encode_without_specials() {
         let run = |chat_prompt: Option<Box<RenderedChat>>| {
@@ -448,12 +448,24 @@ mod tests {
         let chat = RenderedChat {
             prompt: RenderedPrompt::text("hi".into()),
             continuation: "abc".into(),
+            add_special_tokens: false,
             ids: None,
         };
         assert_eq!(
             run(Some(Box::new(chat))),
             (vec![2, 3], Some([2, 3].into())),
             "chat and continuation lose it too, and a dump is told the ids"
+        );
+        let chat = RenderedChat {
+            prompt: RenderedPrompt::text("hi".into()),
+            continuation: "abc".into(),
+            add_special_tokens: true,
+            ids: None,
+        };
+        assert_eq!(
+            run(Some(Box::new(chat))),
+            (vec![0, 2, 3], Some([0, 2, 3].into())),
+            "legacy chat keeps the prompt BOS and drops it from continuation"
         );
     }
 

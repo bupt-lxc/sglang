@@ -36,13 +36,14 @@ pub(super) fn render_chat(
     rendered.map(|(prompt, continuation)| RenderedChat {
         prompt,
         continuation,
+        add_special_tokens: formatter.adds_special_tokens_on_encode(),
         ids,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_utils::checkpoint_formatter;
+    use super::super::test_utils::{chatml_formatter, checkpoint_formatter};
     use super::*;
 
     /// Negative-zero tool history takes the GLM fallback with real messages.
@@ -224,6 +225,22 @@ mod tests {
             Err(TemplateError::Renderer { .. }) => {}
             Err(other) => panic!("expected a Renderer error, got {other:?}"),
             Ok(_) => panic!("an unpaired tool message must not render"),
+        }
+    }
+
+    /// Legacy templates request special tokens on encode; Jinja templates do not.
+    #[test]
+    fn legacy_templates_set_add_special_tokens_and_jinja_does_not() {
+        let body = serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        let request: CreateChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
+        let legacy = chatml_formatter();
+        let jinja = checkpoint_formatter(&serde_json::json!({}), "{{ messages[0].content }}");
+        for (formatter, expect_special_tokens) in [(&legacy, true), (&jinja, false)] {
+            let rendered = render_chat(formatter, body.clone(), &request, &HashMap::new()).unwrap();
+            assert_eq!(rendered.add_special_tokens, expect_special_tokens);
         }
     }
 }
