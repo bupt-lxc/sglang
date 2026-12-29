@@ -1926,6 +1926,7 @@ class UnifiedRadixCache(BasePrefixCache):
     def checkpoint(self, req: Req, *, up_to: int, **kwargs) -> None:
         if self.session.try_checkpoint(req, up_to=up_to, **kwargs):
             return
+        eagle_offset = int(self.tree_core.is_eagle)
         positions = self._interior_resume_points(req, up_to=up_to)
         above_branch: list[int] = []
         if positions:
@@ -1934,11 +1935,11 @@ class UnifiedRadixCache(BasePrefixCache):
                 # A pending SWA branch truncates any insert that reaches it: insert
                 # it on its own, so the first point above it keeps its own window,
                 # and keep the branch cleanup off the windows of the points above.
-                branch_end = branch + int(self.tree_core.is_eagle)
-                if req.kv.cache_protected_len < branch_end < up_to:
-                    above_branch = [p for p in positions if p > branch_end]
+                branch_end = branch + eagle_offset
+                if req.kv.cache_protected_len < branch and branch_end < up_to:
+                    above_branch = [p for p in positions if p > branch]
                     if above_branch:
-                        positions = sorted(set(positions) | {branch_end})
+                        positions = sorted(set(positions) | {branch})
         deferred_end = self._deferred_publish_end if self._defer_backups else None
         l1_only = envs.SGLANG_SWA_INTERIOR_POINTS_L1_ONLY.get() and bool(
             self.window_slots()
@@ -1955,7 +1956,7 @@ class UnifiedRadixCache(BasePrefixCache):
             min(up_to, req.bidir_prefix_len) if req.bidir_prefix_len >= 0 else up_to
         )
         aligned_end = (
-            max(0, effective_up_to - int(self.tree_core.is_eagle))
+            max(0, effective_up_to - eagle_offset)
             // self.page_size
             * self.page_size
         )
@@ -1964,9 +1965,14 @@ class UnifiedRadixCache(BasePrefixCache):
         elif self._checkpoint_keeps_window:
             end = aligned_end
         else:
+            prompt_end = (
+                max(0, len(req.origin_input_ids) - eagle_offset)
+                // self.page_size
+                * self.page_size
+            )
             end = max(
                 aligned_end,
-                len(req.origin_input_ids) // self.page_size * self.page_size,
+                prompt_end,
             )
         with self._keeping_window_end(
             aligned_end if self._checkpoint_keeps_window else None
@@ -1990,7 +1996,7 @@ class UnifiedRadixCache(BasePrefixCache):
                     prev_protected = req.kv.cache_protected_len
                     self._checkpoint_into_tree(
                         req,
-                        up_to=position,
+                        up_to=position + eagle_offset,
                         interior=True,
                         window_starts={ct: ws for ct, (_, _, ws) in covers.items()},
                         l1_only=l1_only and end - position >= window,
@@ -2003,7 +2009,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 self.metrics_collector.increment_swa_interior_resume_points(
                     len(positions)
                 )
-            if l1_only and end - up_to >= window:
+            if l1_only and end - aligned_end >= window:
                 kwargs["l1_only"] = True
             self._free_retained_windows(req.kv, below=aligned_end)
             self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
@@ -2241,7 +2247,9 @@ class UnifiedRadixCache(BasePrefixCache):
         )
         # Interior checkpoints are unfinished inserts; past the prompt a finished
         # request's re-checkpoint of a cut-off SWA branch would run as a final one.
-        end = min(up_to, len(req.origin_input_ids))
+        end = max(
+            0, min(up_to, len(req.origin_input_ids)) - int(self.tree_core.is_eagle)
+        )
         start = req.kv.cache_protected_len
         floor = start
         for slot in self.window_slots():
@@ -2633,7 +2641,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 above = [
                     p
                     for p in self._interior_resume_points(req, up_to=len(token_ids))
-                    if p > branch_end
+                    if p > branching_seqlen
                 ]
                 with self._branch_frontier(min(above) if above else None):
                     self.checkpoint(req, up_to=branch_end)
@@ -2646,7 +2654,11 @@ class UnifiedRadixCache(BasePrefixCache):
             # concurrent requests) instead of the request holding them until it
             # publishes. Their L3 backup is deferred to keep it off the decode
             # bootstrap path; the publishing insert's backup chain covers them.
-            publish_end = len(req.origin_input_ids) // self.page_size * self.page_size
+            publish_end = (
+                max(0, len(req.origin_input_ids) - int(self.tree_core.is_eagle))
+                // self.page_size
+                * self.page_size
+            )
             points = [
                 p
                 for p in self._interior_resume_points(req, up_to=len(token_ids))
@@ -2654,7 +2666,9 @@ class UnifiedRadixCache(BasePrefixCache):
             ]
             if points:
                 with self._deferring_backups(publish_end):
-                    self.checkpoint(req, up_to=points[-1])
+                    self.checkpoint(
+                        req, up_to=points[-1] + int(self.tree_core.is_eagle)
+                    )
         insert_params = InsertParams(
             prev_prefix_len=req.kv.cache_protected_len,
             priority=req.priority or 0,
@@ -2683,13 +2697,13 @@ class UnifiedRadixCache(BasePrefixCache):
             if envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.get():
                 # Keep only the window behind each interior point: points x
                 # window rows, however long the unpublished span.
-                ranges = self._unpublished_retain_ranges(req, len(radix_key))
+                ranges = self._unpublished_retain_ranges(req, effective_cache_len)
                 for comp in self._components_tuple:
                     comp.free_out_of_window_slots(
                         req, len(radix_key) - 1, insert_params, retain_ranges=ranges
                     )
             else:
-                retain_from = self._unpublished_resume_floor(req, len(radix_key))
+                retain_from = self._unpublished_resume_floor(req, effective_cache_len)
                 for comp in self._components_tuple:
                     comp.free_out_of_window_slots(
                         req, len(radix_key) - 1, insert_params, retain_from=retain_from
