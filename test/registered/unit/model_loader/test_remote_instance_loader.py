@@ -46,13 +46,18 @@ def _load_config(backend, extra_config=None):
     )
 
 
-def _mdl(*names: str, kvqr: bool = False) -> torch.nn.Module:
+def _mdl(
+    *names: str,
+    kvqr: bool = False,
+    shape: tuple[int, ...] = (1,),
+    dtype: torch.dtype = torch.float32,
+) -> torch.nn.Module:
     m = torch.nn.Module()
     for n in names:
         c, (*ps, k) = m, n.split(".")
         for p in ps:
             c = c._modules.setdefault(p, torch.nn.Module())
-        c.register_parameter(k, torch.nn.Parameter(torch.zeros(1)))
+        c.register_parameter(k, torch.nn.Parameter(torch.zeros(shape, dtype=dtype)))
     m.post_remote_instance_nccl_recv_tensor = (lambda *_: None) if kvqr else None
     return m
 
@@ -126,6 +131,26 @@ class TestRemoteInstanceModelLoaderExtraConfig(CustomTestCase):
         self.assertEqual(out, ((d0,), None))
         self.assertEqual(post.call_args[1]["headers"], {"Authorization": "Bearer k"})
         self.assertTrue(self._precheck(kvqr, _seed((d0,))))
+
+    def test_digest_includes_shape_dtype_and_precheck_guard(self):
+        """NCCL param digest distinguishes shapes and dtypes so precheck rejects mismatches."""
+        fn = u.compute_nccl_param_names_digest
+        dtypes = (torch.bfloat16, torch.float16, torch.float32)
+        self.assertEqual(len({fn(_mdl("w", dtype=dt)) for dt in dtypes}), len(dtypes))
+        shapes = ((), (1,), (4, 8), (8, 4), (32,))
+        self.assertEqual(len({fn(_mdl("w", shape=s)) for s in shapes}), len(shapes))
+
+        d0 = fn(_mdl("w", shape=(4, 8), dtype=torch.float16))
+        self.enterContext(published_topology())
+        for label, shape, dtype in (
+            ("shape", (8, 4), torch.float16),
+            ("dtype", (4, 8), torch.float32),
+        ):
+            with (
+                self.subTest(mismatch=label, shape=shape, dtype=dtype),
+                self.assertRaisesRegex(RuntimeError, "layout mismatch"),
+            ):
+                self._precheck(_mdl("w", shape=shape, dtype=dtype), _seed((d0,)))
 
     def test_fail_closed_and_tp_sharded_guard(self):
         fn, k = u.compute_nccl_param_names_digest, u.NCCL_PARAM_NAMES_DIGEST_KEY
