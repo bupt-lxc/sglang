@@ -448,5 +448,113 @@ def test_expand_preserves_pdl_launch_flags(supports_pdl):
     }
 
 
+def test_input_row_offset_past_int32():
+    """Input row offsets past 2^31 elements must not overflow int32 in a_ptrs."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA/ROCm GPU")
+
+    device = get_device(0)
+    stride = 1 << 30
+    num_tokens, top_k_num = 3, 2
+    num_experts, max_loras = 2, 1
+    max_lora_rank, N, K = 16, 64, 64
+    dtype = torch.bfloat16
+    required_bytes = (2 * stride + K) * 2 + (512 << 20)
+    free_bytes, _ = torch.cuda.mem_get_info(device)
+    if free_bytes < required_bytes:
+        pytest.skip("insufficient free GPU memory for int32 offset regression")
+
+    raw = hidden_states = None
+    try:
+        set_random_seed(42)
+        raw = torch.empty(2 * stride + K, dtype=dtype, device=device)
+        hidden_states = raw.as_strided((num_tokens, K), (stride, 1))
+        hidden_states.copy_(torch.randn((num_tokens, K), dtype=dtype, device=device))
+
+        topk_ids = torch.zeros(
+            (num_tokens, top_k_num), dtype=torch.int32, device=device
+        )
+        topk_weights = torch.rand(
+            (num_tokens, top_k_num), dtype=torch.float32, device=device
+        )
+        token_lora_mapping = torch.zeros(num_tokens, dtype=torch.int32, device=device)
+        sorted_token_ids = torch.full(
+            (max_loras, BLOCK_SIZE_M),
+            num_tokens * top_k_num,
+            dtype=torch.int32,
+            device=device,
+        )
+        sorted_token_ids[0, : num_tokens * top_k_num] = torch.arange(
+            num_tokens * top_k_num, dtype=torch.int32, device=device
+        )
+        expert_ids = torch.zeros((max_loras, 1), dtype=torch.int32, device=device)
+        num_tokens_post_padded = torch.full(
+            (max_loras,), BLOCK_SIZE_M, dtype=torch.int32, device=device
+        )
+        lora_ids = torch.zeros(max_loras, dtype=torch.int32, device=device)
+        adapter_enabled = torch.ones(max_loras + 1, dtype=torch.int32, device=device)
+
+        lora_a_stacked = [
+            torch.rand(
+                (max_loras, num_experts, max_lora_rank, K),
+                dtype=dtype,
+                device=device,
+            )
+        ]
+        lora_b_stacked = [
+            torch.rand(
+                (max_loras, num_experts, N, max_lora_rank),
+                dtype=dtype,
+                device=device,
+            )
+        ]
+        output = torch.zeros((num_tokens, top_k_num, N), dtype=dtype, device=device)
+        expected = use_torch(
+            hidden_states,
+            token_lora_mapping,
+            topk_ids,
+            topk_weights,
+            lora_a_stacked,
+            lora_b_stacked,
+            top_k_num,
+            mul_routed_weight=True,
+        )
+
+        blk = _get_moe_lora_block_config(max_lora_rank)
+        fused_moe_lora(
+            output=output,
+            qcurr_hidden_states=hidden_states,
+            lora_a_stacked=lora_a_stacked,
+            lora_b_stacked=lora_b_stacked,
+            topk_weights=topk_weights,
+            sorted_token_ids=sorted_token_ids,
+            expert_ids=expert_ids,
+            num_tokens_post_padded=num_tokens_post_padded,
+            max_lora_rank=max_lora_rank,
+            top_k_num=top_k_num,
+            lora_ids=lora_ids,
+            adapter_enabled=adapter_enabled,
+            shrink_block_size_m=BLOCK_SIZE_M,
+            shrink_block_size_n=blk["shrink_block_size_n"],
+            shrink_block_size_k=64,
+            shrink_group_size_m=8,
+            shrink_num_warps=4,
+            shrink_num_stages=2,
+            shrink_split_k=1,
+            expand_block_size_m=BLOCK_SIZE_M,
+            expand_block_size_n=64,
+            expand_block_size_k=blk["expand_block_size_k"],
+            expand_group_size_m=8,
+            expand_num_warps=4,
+            expand_num_stages=2,
+            expand_split_k=1,
+            mul_routed_weight=True,
+        )
+        torch.testing.assert_close(output, expected, atol=1e-2, rtol=1e-2)
+    finally:
+        del hidden_states, raw
+        torch.cuda.empty_cache()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
