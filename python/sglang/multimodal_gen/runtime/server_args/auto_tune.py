@@ -65,6 +65,9 @@ AUTO_ALL_RESIDENT_WEIGHT_MULTIPLE = 2
 # Measured 720p dual-expert video runtime working set above resident weights
 # (~11.3 GiB denoise activations + ~9.0 GiB caching allocator + ~3.7 GiB CUDA/NCCL).
 DUAL_EXPERT_SPEED_RUNTIME_HEADROOM_GB = 24.0
+_ROCM_NATIVE_FP8_ARCHS = frozenset(
+    {"gfx942", "gfx950", "gfx1200", "gfx1201", "gfx1250"}
+)
 
 
 def _device_capacity_gb(device_id: int) -> float | None:
@@ -1436,11 +1439,18 @@ class ServerArgsAutoTuner:
         )
 
     def _supports_native_fp8_weights(self) -> bool:
+        device_ids = list(self._local_device_ids())
         if current_platform.is_rocm():
-            return True
+            try:
+                return all(
+                    current_platform.get_gcn_arch_name(device_id).split(":")[0]
+                    in _ROCM_NATIVE_FP8_ARCHS
+                    for device_id in (device_ids or [0])
+                )
+            except Exception:
+                return False
         if not current_platform.is_cuda():
             return False
-        device_ids = list(self._local_device_ids())
         try:
             if not device_ids:
                 return current_platform.has_device_capability(89)
