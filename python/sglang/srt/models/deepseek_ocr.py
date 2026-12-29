@@ -1694,7 +1694,7 @@ class BaseOCRForCausalLM(nn.Module):
     def _pixel_values_to_embedding(
         self,
         pixel_values: torch.Tensor,
-        images_crop: torch.Tensor,
+        images_crop: Optional[torch.Tensor],
         images_spatial_crop: torch.Tensor,
         has_local_crops: Optional[List[bool]] = None,
     ) -> List[torch.Tensor]:
@@ -1707,12 +1707,21 @@ class BaseOCRForCausalLM(nn.Module):
         )
         embeddings = []
         for i in range(images_spatial_crop.size(0)):
-            patches = images_crop[i][0].to(torch.bfloat16)
-            use_local_crops = (
-                has_local_crops[i]
-                if has_local_crops is not None
-                else torch.sum(patches).item() != 0
-            )
+            if has_local_crops is not None:
+                use_local_crops = has_local_crops[i]
+                if use_local_crops and images_crop is None:
+                    raise ValueError(
+                        "images_crop must be provided when has_local_crops is True"
+                    )
+                patches = (
+                    images_crop[i][0].to(torch.bfloat16) if use_local_crops else None
+                )
+            elif images_crop is None:
+                use_local_crops = False
+                patches = None
+            else:
+                patches = images_crop[i][0].to(torch.bfloat16)
+                use_local_crops = torch.sum(patches).item() != 0
             if self.is_ocr2:
                 embeddings.append(
                     encode_ocr2_image(
@@ -1953,19 +1962,21 @@ class DeepseekOCRForCausalLM(BaseOCRForCausalLM):
                 else bool(item.images_crop.any())
             )
             pixel_values = self._pixels_as(item.feature.unsqueeze(0), target_dtype)
-            images_crop = self._pixels_as(
-                item.images_crop.unsqueeze(0).to(
-                    device=pixel_values.device, non_blocking=True
-                ),
-                target_dtype,
-            )
+            images_crop = None
+            if item_has_local_crops:
+                images_crop = self._pixels_as(
+                    item.images_crop.unsqueeze(0).to(
+                        device=pixel_values.device, non_blocking=True
+                    ),
+                    target_dtype,
+                )
+                assert images_crop.dim() == 6
             images_spatial_crop = item.images_spatial_crop.type(torch.long).to(
                 device=pixel_values.device
             )
             if images_spatial_crop.dim() == 2:
                 images_spatial_crop = images_spatial_crop.unsqueeze(0)
 
-            assert images_crop.dim() == 6
             assert images_spatial_crop.dim() == 3
 
             vision_feature_lists.extend(
