@@ -1113,7 +1113,15 @@ class AscendAttnBackend(AttentionBackend):
             )
             # Encoder replay keeps SWA in the request window, so the paged
             # full-to-SWA mapping does not exist.
-            if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
+            if (
+                self.is_hybrid_swa
+                and self.full_to_swa_index_mapping is not None
+                and not (
+                    prefill_aware_swa
+                    and not ring_swa
+                    and forward_batch.forward_mode.is_decode_or_idle()
+                )
+            ):
                 self.forward_metadata.block_tables_swa = (
                     (
                         self.full_to_swa_index_mapping[
@@ -1435,27 +1443,6 @@ class AscendAttnBackend(AttentionBackend):
                 self.forward_metadata, forward_batch.seq_lens
             )
         self.graph_mode = False
-
-        if (
-            prefill_aware_swa
-            and not ring_swa
-            and forward_batch.forward_mode.is_decode_or_idle()
-        ):
-            references = self.forward_metadata.reference_lens_decode
-            if references is None:
-                references = self.reference_lens[
-                    forward_batch.req_pool_indices.cpu().long()
-                ]
-            positions = torch.arange(
-                self.forward_metadata.block_tables.shape[1] * self.page_size,
-                device=self.device,
-            )
-            self.forward_metadata.swa_mask = reference_swa_decode_mask(
-                self.forward_metadata.seq_lens,
-                references.to(self.device),
-                positions,
-                self.sliding_window_size,
-            )
 
         reference_lens_cpu = getattr(forward_batch, "reference_lens_cpu", None)
         if (
@@ -1918,7 +1905,15 @@ class AscendAttnBackend(AttentionBackend):
             max_len = attention_kv_lens_cpu.max().item()
             max_seq_pages = (max_len + self.page_size - 1) // self.page_size
 
-            if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
+            if (
+                self.is_hybrid_swa
+                and self.full_to_swa_index_mapping is not None
+                and not (
+                    prefill_aware_swa
+                    and forward_mode.is_decode_or_idle()
+                    and not (ring_swa and self.enable_torch_compile)
+                )
+            ):
                 full_page_locs = self.req_to_token[
                     req_pool_indices[:bs],
                     0 : max_len : self.page_size,
