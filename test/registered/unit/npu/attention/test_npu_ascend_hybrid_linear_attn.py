@@ -373,6 +373,37 @@ class TestAscendMambaBackendInitAndReplay(CustomTestCase):
                 seq_lens_cpu=None,
             )
 
+    def test_replay_metadata_preserves_explicit_num_padding_without_seq_lens_cpu(self):
+        """Preserve explicit num_padding when seq_lens_cpu is None."""
+        mamba_map = torch.tensor([0, 10, 20, 30], dtype=torch.int32)
+        with envs.SGLANG_NPU_USE_CANN_FLASH_ATTN.override(True):
+            backend = self._build_backend(mamba_map)
+            req_pool_indices = torch.tensor([1, 2, 3], dtype=torch.int32)
+            backend.init_forward_metadata_out_graph(
+                SimpleNamespace(
+                    batch_size=3,
+                    req_pool_indices=req_pool_indices,
+                    forward_mode=ForwardMode.DECODE,
+                    spec_info=None,
+                    seq_lens_cpu=None,
+                    num_padding=2,
+                    mamba_track_indices=None,
+                    ragged_verify_layout=None,
+                ),
+                in_capture=False,
+            )
+        torch.testing.assert_close(
+            req_pool_indices, torch.tensor([1, 0, 0], dtype=torch.int32)
+        )
+        torch.testing.assert_close(
+            backend.forward_metadata.mamba_cache_indices,
+            torch.tensor([10, 0, 0], dtype=torch.int32),
+        )
+        torch.testing.assert_close(
+            backend.forward_metadata.query_start_loc,
+            torch.tensor([0, 1, 1, 1], dtype=torch.int32),
+        )
+
 
 class TestAscendHybridMtpVerifyUpdate(CustomTestCase):
     def test_update_mamba_state_after_mtp_verify_with_and_without_tracking(self):
