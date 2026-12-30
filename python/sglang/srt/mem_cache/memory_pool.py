@@ -3548,6 +3548,10 @@ class MHATokenToKVPool(KVCache, MHAKVView):
                 cache_k.div_(k_scale)
             if v_scale is not None:
                 cache_v.div_(v_scale)
+            if _is_hip and self.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
+                # Saturate on ROCm so eager FP8 casts do not emit NaN on overflow.
+                cache_k = saturate_to_fp8_range(cache_k, self.dtype)
+                cache_v = saturate_to_fp8_range(cache_v, self.dtype)
             cache_k = cache_k.to(self.dtype)
             cache_v = cache_v.to(self.dtype)
 
